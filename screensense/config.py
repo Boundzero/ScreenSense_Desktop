@@ -138,6 +138,26 @@ class Config:
             or provider_id in self.keys_encrypted
         )
 
+    def store_key(self, provider_id: str, api_key: str, passphrase: Optional[str]) -> None:
+        """Save a provider's key, replacing any copy stored the other way.
+
+        Each key must exist in one form only: a leftover plaintext copy would
+        defeat the encryption, and is also the one that gets used.
+        """
+        if passphrase:
+            salt = base64.b64decode(self.salt_b64) if self.salt_b64 else None
+            enc, salt_b64 = encrypt_api_key(api_key, passphrase, salt=salt)
+            self.keys_encrypted[provider_id] = enc
+            self.salt_b64 = salt_b64
+            self.keys_plaintext.pop(provider_id, None)
+        else:
+            self.keys_plaintext[provider_id] = api_key
+            self.keys_encrypted.pop(provider_id, None)
+        if provider_id == "anthropic":
+            # Otherwise _migrate_legacy() would bring the old key back on load.
+            self.api_key_plaintext = None
+            self.api_key_encrypted = None
+
     def configured_providers(self) -> list[str]:
         """List of provider IDs the user has set up keys for."""
         return [p for p in PROVIDER_IDS if self.has_key_for(p)]

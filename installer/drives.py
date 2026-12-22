@@ -25,7 +25,7 @@ DRIVE_RAMDISK = 6
 
 @dataclass
 class DriveInfo:
-    letter: str           # e.g. "E:"
+    letter: str           # e.g. "E" (no colon)
     label: str            # volume label, or "" if none
     total_bytes: int
     free_bytes: int
@@ -37,11 +37,11 @@ class DriveInfo:
         label = self.label or "Removable Drive"
         gb_free = self.free_bytes / (1024**3)
         gb_total = self.total_bytes / (1024**3)
-        return f"{self.letter}\\  {label}  ({gb_free:.1f} GB free of {gb_total:.1f} GB)"
+        return f"{self.letter}:\\  {label}  ({gb_free:.1f} GB free of {gb_total:.1f} GB)"
 
     @property
     def path(self) -> Path:
-        return Path(f"{self.letter}\\")
+        return Path(f"{self.letter}:\\")
 
 
 def _get_drive_type(letter: str) -> int:
