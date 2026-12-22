@@ -45,7 +45,7 @@ a = Analysis(
         'PySide6.QtPdf', 'PySide6.QtPdfWidgets',
         'tkinter',
         # The installer doesn't need OCR or screen capture or the LLM client
-        'rapidocr_onnxruntime', 'mss', 'imagehash', 'pynput', 'anthropic',
+        'rapidocr_onnxruntime', 'mss', 'pynput', 'anthropic',
     ],
     cipher=block_cipher,
     noarchive=False,

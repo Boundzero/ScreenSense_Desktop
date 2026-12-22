@@ -25,7 +25,7 @@ a = Analysis(
     pathex=['.'],              # current dir contains the screensense/ package
     binaries=[],
     # OCR models and config. Without these OCR silently finds no text, so quiz
-    # highlights and auto-suggest do nothing.
+    # highlights don't work.
     datas=collect_data_files('rapidocr_onnxruntime'),
     hiddenimports=hiddenimports,
     hookspath=[],

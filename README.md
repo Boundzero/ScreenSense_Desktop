@@ -14,8 +14,7 @@ Considering Donating to help support with updates and new features!
 
 > **Note on Gemini model IDs:** Google's API model names include a `-preview` suffix for the 3.x family (`gemini-3-flash-preview`, `gemini-3.1-pro-preview`) — the marketing names "Gemini 3 Flash" don't work directly. The installer ships with the correct IDs. If you see a 404 error after a model is deprecated by Google, edit the `models.google` field in `screensense.json` on the USB drive to point at a current model ID from [https://ai.google.dev/gemini-api/docs/models](https://ai.google.dev/gemini-api/docs/models), or the stable `gemini-2.5-flash` (no preview required).
 
-- **Always watching**: low-CPU background loop, perceptual-hash gate so it only reacts to real changes
-- **Auto-suggest**: local OCR scans for error codes, tracebacks, and stack traces; if it sees something, a small toast appears offering to analyze
+- **Only looks when you ask**: the screen is captured when you press a hotkey, use the tray menu or panel, or tap the remote trigger, never on its own
 - **Ask anytime** (default `Ctrl+Shift+Space`): captures the screen and opens a chat panel — ask anything, follow up freely
 - **Quiz mode** (default `Ctrl+Shift+Q`): finds multiple-choice questions on screen, identifies the correct answer(s), and draws high-contrast highlights directly over them. Handles single answers, "select N" questions, and "select all that apply". Designed with accessibility in mind — bold outline, optional screen dimming, pulse animation, large legible caption
 - **Region modes** (default `Ctrl+Shift+R` ask / `Ctrl+Shift+Z` quiz): drag-select just part of the screen instead of capturing everything
@@ -43,15 +42,12 @@ Get an API key at https://console.anthropic.com/settings/keys.
 ### Architecture
 
 ```
-Screen capture (mss, 2 FPS)
+User hotkey / tray menu / remote trigger
      │
-     ▼  perceptual hash — skip if nothing changed
-Change detector
+     ▼
+Screen capture (mss)
      │
-     ▼  OCR + regex — only on real changes, throttled to every 5s
-Interest detector ─────► Toast notification (user opts in)
-     │
-     ▼  user hotkey OR toast click
+     ▼
 LLM API — Claude, ChatGPT, or Gemini (streaming, vision)
      │
      ▼
@@ -65,14 +61,14 @@ The two local gates (hash + OCR) keep API costs sane. Without them, "always watc
 ```
 screensense/
 ├── screensense/              ← the main app (what ends up on USB)
-│   ├── app.py                ← controller wiring tray, hotkey, watcher, UI
-│   ├── watcher.py            ← screen capture + change detection + OCR
+│   ├── app.py                ← controller wiring tray, hotkeys, capture, UI
+│   ├── capture.py            ← screen capture
 │   ├── providers.py          ← LLM provider abstraction (Anthropic/OpenAI/Google/Open WebUI)
 │   ├── llm_client.py         ← Qt threading layer around providers
 │   ├── quiz.py               ← Quiz mode logic
 │   ├── region_picker.py      ← Drag-to-select overlay
 │   ├── highlight.py          ← Accessibility highlight overlay
-│   ├── ui.py                 ← floating answer panel, toasts
+│   ├── ui.py                 ← floating answer panel
 │   ├── setup_dialog.py       ← first-run / add-provider dialog
 │   ├── settings_dialog.py    ← hotkeys + Telegram output settings
 │   ├── telegram.py           ← Telegram bot output helper
@@ -163,8 +159,6 @@ The config lives in `screensense.json` on the USB drive. It's multi-provider: ea
   "quiz_hotkey": "ctrl+shift+q",
   "region_hotkey": "ctrl+shift+r",
   "region_quiz_hotkey": "ctrl+shift+z",
-  "poll_fps": 2.0,
-  "auto_suggest": true,
   "output_mode": "screen",
   "telegram_token": "",
   "telegram_chat_id": "",
@@ -205,7 +199,7 @@ If OCR can't locate one of the answers (rare — happens with stylized text), th
 
 ## Cost estimate
 
-Per request with a 1568px screenshot: ~1500 input tokens (image) + ~50 input tokens (prompt) + ~200 output tokens. Roughly $0.005–0.01 per question on Sonnet 4.5. The watcher itself costs nothing — only on-demand asks hit the API.
+Per request with a 1568px screenshot: ~1500 input tokens (image) + ~50 input tokens (prompt) + ~200 output tokens. Roughly $0.005–0.01 per question on Sonnet 4.5. Nothing is captured or sent unless you ask.
 
 ## Limitations
 

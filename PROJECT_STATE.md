@@ -26,7 +26,7 @@ It's a tray-resident background app with global hotkeys, a polished floating ans
 - Tray menu for switching providers at runtime
 - Region capture + quiz mode (with DPI scaling fix)
 - Full-screen quiz mode
-- Auto-suggest watcher (detects error codes / quiz patterns and pops a toast)
+- Captures only on user action. **Do not add automatic screen watching or pop-ups** (auto-suggest was removed on purpose)
 - Highlight overlay (draws yellow outline around the correct answer on the user's actual screen)
 - Cloudflare Tunnel support for Open WebUI with service token auth + Browser Integrity Check workaround
 - Installer wizard with drive wipe, encrypted-or-plaintext API key storage, autorun.inf, optional UAC-confirmed scheduled-task autorun
@@ -34,11 +34,9 @@ It's a tray-resident background app with global hotkeys, a polished floating ans
 - **Streaming quiz mode** — quiz `complete_json()` requests `stream=True` internally and collects chunks. Keeps Cloudflare Tunnel happy on long generations and supports thinking models' `thinking` field as a content fallback
 - **Verified end-to-end with `qwen3.6:27b` over Cloudflare tunnel** — local thinking model with vision capability, accurate on CCNA-grade technical content. Runs on a 24GB GPU (RTX 3090) at Q4 quantization
 - **User-customizable hotkeys** — Settings dialog (tray menu → Settings…) lets the user rebind all four capture hotkeys (ask / quiz / region-ask / region-quiz) by pressing a key chord. Changes apply live via `HotkeyListener.rebind()` without restarting the app.
-- **Telegram output mode** — answers can be routed to a Telegram chat instead of the screen. When enabled, NO on-screen UI appears (no panel, no thinking indicator, no highlight overlay, no auto-suggest toast) — only errors still surface on screen so a misconfig isn't silent. Configured via Settings dialog with token + chat-id fields, auto-detect chat id, and a test-message button.
+- **Telegram output mode** — answers can be routed to a Telegram chat instead of the screen. When enabled, NO on-screen UI appears (no panel, no thinking indicator, no highlight overlay) — only errors still surface on screen so a misconfig isn't silent. Configured via Settings dialog with token + chat-id fields, auto-detect chat id, and a test-message button.
 
 **Known limitations / open issues:**
-- OCR currently returns 0 boxes in most runs — needs investigation. Doesn't block functionality (worker proceeds without OCR boxes), but breaks the highlight-overlay feature
-- **Thinking-model accuracy is size-dependent.** Qwen3.5:9b reasoned but never self-terminated on CCNA questions, producing 15K+ chars of thinking with no final output. Qwen3.6:27b doesn't have this issue — it both reasons AND finishes cleanly. Smaller models at the 9B-13B range are unreliable for this kind of task; larger thinking models (or non-thinking models for simpler tasks) work fine.
 - Quiz mode for very long CCNA questions can hit max_tokens limit at 4000 on smaller local models — fix is to crop the region tighter, or use a model with more output capacity
 
 ---
@@ -51,10 +49,10 @@ It's a tray-resident background app with global hotkeys, a polished floating ans
 └────────────┬────────────────────────────────────────────────┘
              │
    ┌─────────▼──────────┐    ┌──────────────────┐
-   │ Watcher thread     │    │ Region picker    │
+   │ Screen capture     │    │ Region picker    │
    │ - mss screen grab  │    │ (transparent     │
-   │ - perceptual hash  │    │  drag-rect       │
-   │ - OCR for detect   │    │  overlay)        │
+   │ - on user action   │    │  drag-rect       │
+   │   only             │    │  overlay)        │
    └────────┬───────────┘    └──────┬───────────┘
             │ Frame                  │ (x,y,w,h)
             ▼                        ▼
@@ -109,11 +107,11 @@ screensense/                              ← outer folder (where .venv lives)
 │   ├── setup_dialog.py                    ← First-run / "add provider" dialog
 │   ├── settings_dialog.py                 ← Hotkeys + Telegram output settings
 │   ├── telegram.py                        ← Telegram bot output helper (urllib)
-│   ├── watcher.py                         ← Screen capture + change detection (background)
-│   ├── ocr.py                             ← Thread-safe OCR helper (per-thread engines)
+│   ├── capture.py                         ← Screen capture, on user action only
+│   ├── ocr.py                             ← OCR with text positions (one engine per call)
 │   ├── region_picker.py                   ← Drag-to-select overlay with DPI handling
 │   ├── highlight.py                       ← Accessibility highlight overlay
-│   └── ui.py                              ← AnswerPanel, Toast, Card base classes
+│   └── ui.py                              ← AnswerPanel, Card base classes
 │
 └── installer/                             ← installer wizard package
     ├── __init__.py
@@ -169,10 +167,10 @@ Cloudflare's Browser Integrity Check (BIC) returns Error 1010 (HTTP 403) when it
 For users tunneling through Cloudflare with Access policies. Setup dialog has an expandable "Behind a Cloudflare tunnel?" section that holds the CF-Access-Client-Id and CF-Access-Client-Secret. **On the Cloudflare side, the user must set a policy with Action: Service Auth — Allow policies still redirect to IdP login.**
 
 ### 9. Thread-safe OCR (`ocr.py`)
-onnxruntime sessions are bound to the creating thread. Calling them cross-thread causes Windows access-violation crashes (silent process death, not a Python exception). Our `ocr.py` maintains a per-thread engine pool — first call from a given thread creates an engine, subsequent calls from the same thread reuse it. Worker threads (quiz mode) and the watcher thread each get their own engine.
+onnxruntime sessions are bound to the creating thread. Calling them cross-thread causes Windows access-violation crashes (silent process death, not a Python exception). Our `ocr.py` creates an engine on the calling thread for each quiz and releases it afterwards.
 
 ### 10. QuizWorker does its own OCR inside the worker thread
-Earlier the main thread did OCR before kicking off the worker. That triggered the cross-thread onnxruntime crash. Now the worker thread calls `ocr_image_with_positions()` itself, which auto-binds an engine to the worker thread.
+Earlier the main thread did OCR before kicking off the worker. That triggered the cross-thread onnxruntime crash. Now the worker thread calls `ocr_full_detail()` itself, so the engine belongs to the worker thread.
 
 ### 11. Qt signal connections use `QueuedConnection` explicitly
 Lambdas connected to signals have no QObject parent, so Qt's auto-detection runs the slot on the emitting (worker) thread instead of the main thread. Touching widgets from a non-main thread = hard Windows crash. **All worker→main connections must use bound methods AND specify `Qt.ConnectionType.QueuedConnection`**.
@@ -195,7 +193,6 @@ When `config.output_mode == "telegram"` (and token + chat-id are set), the app r
 - **Thinking/loading indicators** → replaced with a one-line "📸 captured — analyzing…" notice sent to Telegram (best-effort; notice failures are swallowed).
 - **Errors** → ALWAYS shown on screen via `panel.show_error()`, never gated on mode. A silent misconfig is the worst outcome, so errors bypass Telegram routing.
 - **If a Telegram send fails** → fall back to showing the answer (and the failure reason) on screen. Never lose the answer.
-- **Auto-suggest** → suppressed entirely in Telegram mode. It's an on-screen toast interaction, and auto-firing to Telegram on every detected error would spam the chat.
 - The gating helper is `_telegram_mode()`; delivery goes through `_send_telegram()` (errors fall back to screen) and `_telegram_notice()` (best-effort, swallows errors). Quiz text is built once by `_format_quiz_text()` and used by both screen and Telegram paths.
 
 ### 14d. Custom hotkeys via rebind

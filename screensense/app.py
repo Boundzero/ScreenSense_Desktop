@@ -1,4 +1,4 @@
-"""Main application controller — wires tray, hotkey, watcher, API, and UI."""
+"""Main application controller — wires tray, hotkeys, capture, API, and UI."""
 from __future__ import annotations
 
 import sys
@@ -11,6 +11,8 @@ from PySide6.QtWidgets import QApplication, QDialog, QMenu, QMessageBox, QSystem
 from pynput import keyboard
 
 from . import VERSION_TEXT
+from . import capture
+from .capture import Frame
 from .config import Config
 from .highlight import HighlightOverlay, HighlightTarget
 from .llm_client import Conversation, ask_about_screen, ask_followup, make_client
@@ -18,8 +20,7 @@ from .providers import PROVIDERS
 from .quiz import QuizResult, run_quiz_analysis
 from .region_picker import RegionPicker
 from .setup_dialog import obtain_provider_and_key, add_provider_dialog
-from .ui import AnswerPanel, Toast
-from .watcher import Frame, ScreenWatcher, start_watcher
+from .ui import AnswerPanel
 
 
 def _make_tray_icon() -> QIcon:
@@ -200,7 +201,6 @@ class ScreenSenseApp(QObject):
             sys.exit(1)
 
         self.conversation = Conversation()
-        self.active_toast: Optional[Toast] = None
 
         # UI surfaces
         self.panel = AnswerPanel()
@@ -221,9 +221,6 @@ class ScreenSenseApp(QObject):
         self.act_region_ask.triggered.connect(self._capture_region_and_ask)
         self.act_region_quiz = QAction("Quiz mode on a region…")
         self.act_region_quiz.triggered.connect(self._capture_region_and_quiz)
-        self.act_toggle = QAction("Auto-suggest on errors", checkable=True)
-        self.act_toggle.setChecked(self.config.auto_suggest)
-        self.act_toggle.toggled.connect(self._toggle_auto)
         self.act_settings = QAction("Settings…")
         self.act_settings.triggered.connect(self._open_settings)
         self.act_version = QAction(f"ScreenSense {VERSION_TEXT}")
@@ -242,7 +239,6 @@ class ScreenSenseApp(QObject):
         menu.addAction(self.act_region_quiz)
         menu.addSeparator()
         menu.addMenu(self.provider_menu)
-        menu.addAction(self.act_toggle)
         menu.addAction(self.act_settings)
         menu.addSeparator()
         menu.addAction(self.act_version)
@@ -250,12 +246,6 @@ class ScreenSenseApp(QObject):
         self.tray.setContextMenu(menu)
         self.tray.activated.connect(self._on_tray_click)
         self.tray.show()
-
-        # Watcher thread
-        self.watcher, self.watcher_thread = start_watcher(fps=self.config.poll_fps)
-        self.watcher.scan_enabled = self.config.auto_suggest
-        self.watcher.interesting_detected.connect(self._on_interesting)
-        self.watcher_thread.start()
 
         # Global hotkeys
         self.hotkey = HotkeyListener(
@@ -491,28 +481,6 @@ class ScreenSenseApp(QObject):
             )
 
 
-    def _on_interesting(self, frame: Frame) -> None:
-        if not self.config.auto_suggest:
-            return
-        # In Telegram mode, the whole point is that nothing appears on screen.
-        # The auto-suggest toast is an on-screen prompt, and auto-firing to
-        # Telegram on every detected error would spam the chat. So we suppress
-        # auto-suggest entirely in Telegram mode — the user drives via hotkeys.
-        if self._telegram_mode():
-            return
-        if self.panel.isVisible():
-            return  # don't pester when user is already in a session
-        hits = ", ".join(frame.interesting_hits[:2])
-        toast = Toast(f"I see something that looks like an error:\n{hits}", "Analyze")
-        toast.clicked.connect(lambda: self._toast_clicked(toast, frame))
-        self.active_toast = toast
-        toast.show()
-
-    def _toast_clicked(self, toast: Toast, frame: Frame) -> None:
-        toast.fade_out()
-        self._force_telegram = False
-        self._ask_about(frame, question="There's likely an error on this screen. Identify it and explain how to fix it.")
-
     def _telegram_mode(self) -> bool:
         """True if answers should go to Telegram instead of the screen.
 
@@ -559,11 +527,6 @@ class ScreenSenseApp(QObject):
             )
         except Exception:
             pass
-
-    def _toggle_auto(self, enabled: bool) -> None:
-        self.config.auto_suggest = enabled
-        self.watcher.scan_enabled = enabled
-        self.config.save()
 
     def _open_settings(self) -> None:
         """Open the settings dialog; apply hotkey + output changes on accept."""
@@ -618,14 +581,11 @@ class ScreenSenseApp(QObject):
     def _schedule_capture(self, action, remote: bool = False) -> None:
         """Hide our own windows, then grab the screen and pass it to `action`.
 
-        Always takes a new screenshot. The watcher's last frame is not usable
-        here: it skips changes below its threshold, so it can show an earlier
-        question. If called again before the grab, the newest call wins.
+        This is the only way a full-screen capture starts, and always on a user
+        action. If called again before the grab, the newest call wins.
         """
         self._pending_capture = (action, remote)
         self._dismiss_highlight()
-        if self.active_toast is not None:
-            self.active_toast.hide()
         if self.panel.isVisible():
             self._restore_panel = True
             self.panel.hide()
@@ -634,7 +594,7 @@ class ScreenSenseApp(QObject):
     def _do_pending_capture(self) -> None:
         action, remote = self._pending_capture
         self._pending_capture = None
-        frame = self.watcher.grab_now()
+        frame = capture.grab_screen()
         if self._restore_panel:
             self._restore_panel = False
             self.panel.show()
@@ -724,7 +684,6 @@ class ScreenSenseApp(QObject):
 
     def _grab_region(self, x: int, y: int, w: int, h: int) -> Optional["Frame"]:
         """Capture just the specified screen region."""
-        from .watcher import Frame
         import time as _time
         try:
             import mss
@@ -794,7 +753,7 @@ class ScreenSenseApp(QObject):
             self.panel.title.setText("ScreenSense")
             if img is not None:
                 from .llm_client import Turn
-                from .watcher import to_png_bytes
+                from .capture import to_png_bytes
                 self._reset_conversation()
                 self.conversation.turns.append(Turn(
                     role="user",
@@ -997,8 +956,5 @@ class ScreenSenseApp(QObject):
                 self.trigger_server.stop()
             except Exception:
                 pass
-        self.watcher.stop()
-        self.watcher_thread.quit()
-        self.watcher_thread.wait(1500)
         self.tray.hide()
         self.app.quit()

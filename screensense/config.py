@@ -53,7 +53,7 @@ class Config:
     # Stored as {provider_id: {"base_url": "..."}}.
     extras: dict = field(default_factory=dict)
 
-    # Hotkeys and watcher behavior
+    # Hotkeys
     hotkey: str = "ctrl+shift+space"
     quiz_hotkey: str = "ctrl+shift+q"
     region_hotkey: str = "ctrl+shift+r"
@@ -66,8 +66,6 @@ class Config:
     quiz_hotkey_mouse: str = ""
     region_hotkey_mouse: str = ""
     region_quiz_hotkey_mouse: str = ""
-    poll_fps: float = 2.0
-    auto_suggest: bool = True
 
     # Output routing. "screen" = normal on-screen panel/overlay.
     # "telegram" = send answers to a Telegram chat, suppress on-screen UI

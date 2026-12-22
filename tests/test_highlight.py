@@ -11,7 +11,7 @@ from PySide6.QtCore import QRect
 import screensense.highlight as H
 from screensense.ocr import ocr_full_detail
 from screensense.quiz import locate_answer
-from screensense.watcher import OcrBox
+from screensense.capture import OcrBox
 
 
 def rows(*texts):

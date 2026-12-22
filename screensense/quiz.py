@@ -1,7 +1,7 @@
 """Quiz mode — identify correct answer(s) to a question on screen and locate them.
 
 Strategy:
-  1. OCR the screen with positional data (already done by the watcher).
+  1. OCR the capture with positional data, while the model is answering.
   2. Ask Claude to identify the correct answer(s), returning a structured
      response. Handles single-answer, "select all that apply", and
      "select N" questions.
@@ -26,7 +26,7 @@ from PIL import Image
 from PySide6.QtCore import QObject, QThread, Signal
 
 from .providers import Provider
-from .watcher import OcrBox, to_png_bytes
+from .capture import OcrBox, to_png_bytes
 
 
 QUIZ_SYSTEM_PROMPT = """You are an exam-helper analyzing a screenshot. Your job

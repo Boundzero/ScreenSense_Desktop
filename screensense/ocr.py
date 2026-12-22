@@ -1,72 +1,31 @@
-"""Thread-safe OCR helper.
+"""On-demand OCR with text positions, used by quiz mode.
 
-onnxruntime sessions are not safe to call from a thread other than the one
-that created them — doing so causes access-violation crashes on Windows.
-
-This helper maintains a per-thread OCR engine. The first call from a given
-thread creates an engine bound to that thread. Subsequent calls from the
-same thread reuse it. Calls from other threads create their own engine.
-
-This is the right tradeoff for ScreenSense: we have at most two threads
-that do OCR (the watcher's auto-suggest scan, and the on-demand quiz worker),
-so we end up with at most two engine instances — a modest memory cost in
-exchange for crash-free behavior.
+onnxruntime sessions are not safe to call from a thread other than the one that
+created them: doing so causes access-violation crashes on Windows. So each call
+makes its own engine, on the calling thread, and releases it afterwards.
 """
 from __future__ import annotations
 
 import os
 import sys
-import threading
 from typing import Callable, Optional, TYPE_CHECKING
 
 from PIL import Image
 
 if TYPE_CHECKING:
-    from .watcher import OcrBox
+    from .capture import OcrBox
 
 
-_engines: dict[int, object] = {}
-_engines_lock = threading.Lock()
-
-
-def _get_or_create_engine() -> Optional[object]:
-    """Return the OCR engine bound to the *calling* thread, creating it if needed."""
-    tid = threading.get_ident()
-    with _engines_lock:
-        if tid in _engines:
-            return _engines[tid]
-    # Outside the lock: import + construction can be slow, and we don't want
-    # to block other threads' lookups while this one initializes.
+def _create_engine() -> Optional[object]:
     try:
         from rapidocr_onnxruntime import RapidOCR
         # More threads than this makes it slower, not faster. The default 2000 px
         # side limit would shrink the strips used by ocr_full_detail().
-        engine = RapidOCR(intra_op_num_threads=min(8, os.cpu_count() or 4), max_side_len=8000)
-        print("[ScreenSense] text recognition ready", file=sys.stderr, flush=True)
+        return RapidOCR(intra_op_num_threads=min(8, os.cpu_count() or 4), max_side_len=8000)
     except Exception as e:
         print(f"[ScreenSense] text recognition unavailable: {type(e).__name__}: {e}",
               file=sys.stderr, flush=True)
-        engine = None
-    with _engines_lock:
-        # Race-check: another thread might have populated this slot. Unlikely
-        # (only one thread per tid by definition) but harmless to handle.
-        _engines.setdefault(tid, engine)
-        return _engines[tid]
-
-
-def ocr_image_with_positions(img: Image.Image) -> list["OcrBox"]:
-    """Run OCR on a PIL image and return boxes in the image's coordinate space.
-
-    Safe to call from any thread. The engine is created lazily per-thread.
-    """
-    engine = _get_or_create_engine()
-    if engine is None:
-        return []
-
-    # Downscale for OCR speed, remember the scale factor to map boxes back.
-    small = img.copy()
-    small.thumbnail((1280, 720), Image.LANCZOS)
-    return _read(engine, small, img.width / small.width, img.height / small.height)
+        return None
 
 
 # Full-detail OCR: strip height and overlap in pixels. The overlap has to be
@@ -78,13 +37,13 @@ _STRIP_OVERLAP = 100
 def ocr_full_detail(
     img: Image.Image, should_stop: Callable[[], bool] = lambda: False,
 ) -> list["OcrBox"]:
-    """Like ocr_image_with_positions(), but able to read a whole large desktop.
+    """Read an image and return boxes in its own pixel coordinates.
 
-    That one shrinks everything to 1280x720, which makes normal text on a 4K or
-    multi-monitor capture unreadable. This one takes seconds rather than a
-    fraction of one, so it's for on-demand use only.
+    Works in strips at close to full size: shrinking a 4K or multi-monitor
+    capture to fit the OCR model makes normal text unreadable. Can take several
+    seconds. Safe to call from any thread.
     """
-    engine = _get_or_create_engine()
+    engine = _create_engine()
     if engine is None:
         return []
 
@@ -122,7 +81,7 @@ def _same_place(a: "OcrBox", b: "OcrBox") -> bool:
 
 def _read(engine, img: Image.Image, scale_x: float, scale_y: float) -> list["OcrBox"]:
     """OCR one image as is, multiplying the box coordinates by the scales."""
-    from .watcher import OcrBox
+    from .capture import OcrBox
 
     try:
         # use_cls detects upside-down text, which screens don't have.

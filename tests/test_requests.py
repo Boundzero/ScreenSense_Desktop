@@ -23,7 +23,7 @@ import screensense.app as A
 import screensense.telegram as T
 from screensense.providers import Conversation
 from screensense.ui import AnswerPanel
-from screensense.watcher import Frame
+from screensense.capture import Frame
 
 class Provider:
     display_name = "Fake"; model = "m"
@@ -35,14 +35,17 @@ class Provider:
             time.sleep(0.1)
             yield (turn.text or "shot") + " "
 
-class Watcher:
+class Screen:
     shots = 0
     fail = False
-    def grab_now(self):
-        Watcher.panel_visible = app.panel.isVisible()
-        if self.fail: return None
-        Watcher.shots += 1
-        return Frame(image=Image.new("RGB", (40, 30), (Watcher.shots, 0, 0)), timestamp=0)
+    panel_visible = None
+
+def grab():
+    Screen.panel_visible = app.panel.isVisible()
+    if Screen.fail: return None
+    Screen.shots += 1
+    return Frame(image=Image.new("RGB", (40, 30), (Screen.shots, 0, 0)), timestamp=0)
+A.capture.grab_screen = grab
 
 sent = []
 T.send_to_telegram = lambda tok, chat, text: sent.append(text)
@@ -50,7 +53,7 @@ app = A.ScreenSenseApp.__new__(A.ScreenSenseApp)
 QObject.__init__(app)
 app.config = NS(output_mode="screen", telegram_token="t", telegram_chat_id="c")
 app.provider = Provider(); app.conversation = Conversation(); app.panel = AnswerPanel()
-app.watcher = Watcher(); app.active_toast = None; app._active_highlight = None
+app._active_highlight = None
 app._init_request_state()
 
 def spin(sec):
@@ -86,25 +89,42 @@ class RequestFlow(unittest.TestCase):
         self.check("""
             app.panel.show()
             app._capture_and_ask(); spin(1.0)
-            assert Watcher.panel_visible is False
+            assert Screen.panel_visible is False
             assert app.panel.isVisible()
             app._capture_and_ask(); spin(1.0)
             a, b = app.provider.seen
-            assert Watcher.shots == 2 and a.image_png != b.image_png
+            assert Screen.shots == 2 and a.image_png != b.image_png
+        """)
+
+    def test_the_running_app_never_captures_by_itself(self):
+        self.check("""
+            import mss
+            from screensense.config import Config
+            from screensense.mouse_hotkeys import MouseHotkeyListener
+            opened = []
+            mss.mss = lambda *a, **k: opened.append(1)
+            Config.load = classmethod(lambda cls: cls())
+            A.obtain_provider_and_key = lambda cfg: ("openwebui", "k", "m", {"base_url": "http://127.0.0.1:9"})
+            A.HotkeyListener.start = MouseHotkeyListener.start = lambda self: None
+            app = A.ScreenSenseApp(qt)
+            spin(2.5)
+            assert Screen.shots == 0 and not opened
+            app.act_ask.trigger(); spin(0.4)
+            assert Screen.shots == 1
         """)
 
     def test_two_quick_presses_make_one_capture(self):
         self.check("""
             app._capture_and_ask(); app._capture_and_ask(); spin(1.0)
-            assert Watcher.shots == 1 and len(app.provider.seen) == 1
+            assert Screen.shots == 1 and len(app.provider.seen) == 1
         """)
 
     def test_failed_remote_capture_does_not_redirect_the_next_answer(self):
         self.check("""
-            Watcher.fail = True
+            Screen.fail = True
             assert app._handle_remote_trigger("ask") == (True, ""); spin(0.4)
             assert len(sent) == 1 and "Couldn't capture" in sent[0], sent
-            Watcher.fail = False
+            Screen.fail = False
             app._capture_and_ask(); spin(1.0)
             assert len(sent) == 1 and "shot" in app.panel.body.toPlainText()
         """)
