@@ -249,6 +249,7 @@ class ScreenSenseApp(QObject):
 
         # Watcher thread
         self.watcher, self.watcher_thread = start_watcher(fps=self.config.poll_fps)
+        self.watcher.scan_enabled = self.config.auto_suggest
         self.watcher.interesting_detected.connect(self._on_interesting)
         self.watcher_thread.start()
 
@@ -557,6 +558,7 @@ class ScreenSenseApp(QObject):
 
     def _toggle_auto(self, enabled: bool) -> None:
         self.config.auto_suggest = enabled
+        self.watcher.scan_enabled = enabled
         self.config.save()
 
     def _open_settings(self) -> None:

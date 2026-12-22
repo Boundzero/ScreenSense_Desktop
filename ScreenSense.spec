@@ -4,7 +4,7 @@
 # -*- mode: python ; coding: utf-8 -*-
 
 import os
-from PyInstaller.utils.hooks import collect_submodules
+from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 
 block_cipher = None
 
@@ -19,7 +19,9 @@ a = Analysis(
     ['run_screensense.py'],   # standalone entry point (uses absolute imports)
     pathex=['.'],              # current dir contains the screensense/ package
     binaries=[],
-    datas=[],
+    # OCR models and config. Without these OCR silently finds no text, so quiz
+    # highlights and auto-suggest do nothing.
+    datas=collect_data_files('rapidocr_onnxruntime'),
     hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},

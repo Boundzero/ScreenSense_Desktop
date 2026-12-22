@@ -14,6 +14,7 @@ exchange for crash-free behavior.
 """
 from __future__ import annotations
 
+import sys
 import threading
 from typing import Optional, TYPE_CHECKING
 
@@ -38,7 +39,10 @@ def _get_or_create_engine() -> Optional[object]:
     try:
         from rapidocr_onnxruntime import RapidOCR
         engine = RapidOCR()
-    except Exception:
+        print("[ScreenSense] text recognition ready", file=sys.stderr, flush=True)
+    except Exception as e:
+        print(f"[ScreenSense] text recognition unavailable: {type(e).__name__}: {e}",
+              file=sys.stderr, flush=True)
         engine = None
     with _engines_lock:
         # Race-check: another thread might have populated this slot. Unlikely

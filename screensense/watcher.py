@@ -94,6 +94,7 @@ class ScreenWatcher(QObject):
         super().__init__()
         self.fps = fps
         self.hash_threshold = hash_threshold  # Hamming distance to consider "changed"
+        self.scan_enabled = True   # OCR changed frames for error patterns
         self._running = False
         self._last_hash: Optional[imagehash.ImageHash] = None
         self._last_interesting_emit = 0.0
@@ -164,7 +165,7 @@ class ScreenWatcher(QObject):
 
                 # Gate 2: OCR + regex. Only fires the "auto-suggest" path.
                 # Throttle to once every 5s so we don't spam the user.
-                if time.monotonic() - self._last_interesting_emit > 5.0:
+                if self.scan_enabled and time.monotonic() - self._last_interesting_emit > 5.0:
                     hits = self._scan_for_interesting(img)
                     if hits:
                         frame.interesting_hits = hits
