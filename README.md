@@ -162,6 +162,7 @@ The config lives in `screensense.json` on the USB drive. It's multi-provider: ea
   "output_mode": "screen",
   "telegram_token": "",
   "telegram_chat_id": "",
+  "highlight_enabled": true,
   "highlight_dim_background": true,
   "highlight_pulse": true,
   "highlight_outline_width": 8,
@@ -176,6 +177,8 @@ Most settings (hotkeys, output mode, Telegram, provider switching) are editable 
 The highlight overlay is designed for users with visual impairments. Defaults are tuned to WCAG-level contrast:
 
 - **Triple-layer outline** — thick black border + bright color middle + thin white inner. Visible on any background (light, dark, photo, gradient)
+- **Click to clear** — clicking a highlighted answer selects it and removes its highlight. Esc clears them all
+- **Optional** — untick "Highlight answers on screen" in the tray menu to get answers in the panel only
 - **Bright yellow default** — high contrast against most screen content. Customize via `highlight_color_rgb` if yellow doesn't work for your vision
 - **Screen dimming** — everything except the answer goes 55% darker, drawing the eye to the highlight. Disable with `highlight_dim_background: false`
 - **Pulsing animation** — gentle 20 FPS pulse on outline width. Some users find motion distracting; disable with `highlight_pulse: false`

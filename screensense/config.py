@@ -85,6 +85,7 @@ class Config:
     trigger_server_token: str = ""       # auto-generated when enabled
 
     # Highlight overlay accessibility settings
+    highlight_enabled: bool = True       # False = quiz answers only in the panel
     highlight_dim_background: bool = True
     highlight_pulse: bool = True
     highlight_outline_width: int = 8

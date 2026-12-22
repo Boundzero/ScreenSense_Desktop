@@ -6,7 +6,8 @@ from unittest import mock
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PIL import Image, ImageDraw, ImageFont
-from PySide6.QtCore import QRect
+from PySide6.QtCore import QPoint, QRect
+from PySide6.QtWidgets import QApplication
 
 import screensense.highlight as H
 from screensense.ocr import ocr_full_detail
@@ -113,6 +114,53 @@ class MixedScales(unittest.TestCase):
             self.assertEqual(H.to_logical((300, 600, 150, 30)), (200, 400, 100, 20))
             self.assertEqual(H.to_logical((1343 + 250, -1440 + 500, 125, 25)), (1343 + 200, -1440 + 400, 100, 20))
             self.assertIs(H.screen_at(2000, -100), upper)
+
+
+
+class ClickToClear(unittest.TestCase):
+    def setUp(self):
+        self.qt = QApplication.instance() or QApplication([])
+        self.down, self.pos = set(), QPoint(0, 0)
+        for target, fake in ((H, "_is_down"), (H.QCursor, "pos")):
+            value = (lambda vk: vk in self.down) if fake == "_is_down" else (lambda: self.pos)
+            patch = mock.patch.object(target, fake, value)
+            patch.start(); self.addCleanup(patch.stop)
+
+    def overlay(self, *rects):
+        o = H.HighlightOverlay([H.HighlightTarget(r, "x") for r in rects], pulse=False)
+        self.closed = []
+        o.dismissed.connect(lambda: self.closed.append(1))
+        o._poll_input()
+        return o
+
+    def press(self, o, key, x=0, y=0):
+        self.pos = o.geometry().topLeft() + QPoint(x, y)
+        self.down = {key}; o._poll_input()
+        self.down = set(); o._poll_input()
+
+    def test_clicking_the_answer_closes_it_once(self):
+        o = self.overlay((100, 100, 80, 20))
+        self.press(o, H.VK_LBUTTON, 400, 300)
+        self.assertEqual(self.closed, [])
+        self.press(o, H.VK_LBUTTON, 140, 110)
+        o._dismiss()
+        self.assertEqual(self.closed, [1])
+
+    def test_several_answers_clear_one_at_a_time(self):
+        o = self.overlay((100, 100, 80, 20), (100, 200, 80, 20))
+        self.press(o, H.VK_LBUTTON, 140, 110)
+        self.press(o, H.VK_LBUTTON, 140, 110)
+        self.assertEqual((o._clicked, self.closed), ({0}, []))
+        o.grab()   # still paints
+        self.press(o, H.VK_LBUTTON, 140, 210)
+        self.assertEqual(self.closed, [1])
+
+    def test_escape_closes_all_and_a_held_button_does_not(self):
+        self.down, self.pos = {H.VK_LBUTTON}, QPoint(140, 110)
+        o = self.overlay((100, 100, 80, 20), (100, 200, 80, 20))
+        self.assertEqual((o._clicked, self.closed), (set(), []))
+        self.press(o, H.VK_ESCAPE)
+        self.assertEqual(self.closed, [1])
 
 
 if __name__ == "__main__":

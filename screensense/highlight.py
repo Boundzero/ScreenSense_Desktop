@@ -12,15 +12,19 @@ Design for low-vision users:
   - Pulsing animation (toggleable — some users find motion distracting)
   - Numbered badges (1, 2, 3...) on each highlight when there are 2+
   - Combined caption panel listing all correct answers
-  - Auto-dismiss after 30 seconds, or Esc, or click anywhere
+  - Clicking an answer removes its highlight, and the click still reaches the
+    app underneath. Esc, the button, or a click on the dimmed area closes it all
+  - Auto-dismiss after 30 seconds
 """
 from __future__ import annotations
 
+import ctypes
+import sys
 from dataclasses import dataclass
 from typing import Optional
 
-from PySide6.QtCore import Qt, QPropertyAnimation, QRectF, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QGuiApplication, QPainter, QPen, QBrush, QPainterPath
+from PySide6.QtCore import Qt, QPointF, QRectF, QTimer, Signal
+from PySide6.QtGui import QColor, QCursor, QFont, QGuiApplication, QPainter, QPen, QBrush, QPainterPath
 from PySide6.QtWidgets import QPushButton, QWidget
 
 
@@ -29,6 +33,16 @@ DEFAULT_OUTLINE_COLOR = QColor(255, 230, 0)         # bright yellow
 DEFAULT_OUTLINE_WIDTH = 8
 CAPTION_FONT_SIZE = 18
 DIM_OPACITY = 0.55                                  # how much to darken the rest of the screen
+TARGET_PAD = 12                                     # gap between the answer and its outline
+
+VK_LBUTTON, VK_RBUTTON, VK_ESCAPE = 0x01, 0x02, 0x1B
+
+
+def _is_down(vk: int) -> bool:
+    """Whether a key or mouse button is down, or was tapped since the last call."""
+    if sys.platform != "win32":
+        return False
+    return bool(ctypes.windll.user32.GetAsyncKeyState(vk) & 0x8001)
 
 
 @dataclass
@@ -97,6 +111,8 @@ class HighlightOverlay(QWidget):
         self.outline_color = outline_color
         self.outline_width = outline_width
         self._pulse_phase = 0.0
+        self._clicked: set[int] = set()   # targets whose highlight was clicked away
+        self._closed = False
 
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -138,6 +154,17 @@ class HighlightOverlay(QWidget):
         else:
             self._timer = None
 
+        # Windows passes clicks on fully transparent pixels to the app below, so
+        # a click on the answer itself never arrives as a mouse event. Nor does
+        # Esc, because this window doesn't take focus. Watch for both.
+        # Anything already held down when we appear doesn't count.
+        self._was_down = {vk: True for vk in (VK_LBUTTON, VK_RBUTTON, VK_ESCAPE)}
+        for vk in self._was_down:
+            _is_down(vk)   # forget taps from before we appeared
+        self._input_timer = QTimer(self)
+        self._input_timer.timeout.connect(self._poll_input)
+        self._input_timer.start(20)
+
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         # Auto-dismiss after 30s
         QTimer.singleShot(30_000, self._dismiss)
@@ -149,9 +176,39 @@ class HighlightOverlay(QWidget):
             super().keyPressEvent(event)
 
     def mousePressEvent(self, event):
-        # Click anywhere except the dismiss button dismisses.
-        if not self.dismiss_btn.geometry().contains(event.position().toPoint()):
+        # Only visible parts get here: outlines, caption and the dimmed area.
+        if not self._click_target(event.position()):
             self._dismiss()
+
+    def _poll_input(self) -> None:
+        pressed = set()
+        for vk, was_down in self._was_down.items():
+            down = _is_down(vk)
+            if down and not was_down:
+                pressed.add(vk)
+            self._was_down[vk] = down
+        if VK_ESCAPE in pressed:
+            self._dismiss()
+        elif pressed:
+            self._click_target(QPointF(QCursor.pos() - self.geometry().topLeft()))
+
+    def _click_target(self, pos: QPointF) -> bool:
+        """Remove the highlight at a widget position. True if there was one."""
+        edge = self.outline_width
+        hits = {i for i, r in enumerate(self._local_rects())
+                if r.adjusted(-edge, -edge, edge, edge).contains(pos)}
+        self._clicked |= hits
+        if len(self._clicked) == len(self.targets):
+            self._dismiss()
+        elif hits:
+            self.update()
+        return bool(hits)
+
+    def _local_rects(self) -> list[QRectF]:
+        """Every target's outline, in widget coordinates."""
+        origin, pad = self.geometry().topLeft(), TARGET_PAD
+        return [QRectF(x - origin.x() - pad, y - origin.y() - pad, w + 2 * pad, h + 2 * pad)
+                for x, y, w, h in (t.rect for t in self.targets)]
 
     def _on_pulse_tick(self) -> None:
         import math
@@ -159,6 +216,10 @@ class HighlightOverlay(QWidget):
         self.update()
 
     def _dismiss(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._input_timer.stop()
         if self._timer:
             self._timer.stop()
         self.hide()
@@ -170,15 +231,7 @@ class HighlightOverlay(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
 
-        origin = self.geometry().topLeft()
-        # Convert all target rects to widget-local coords
-        local_rects: list[QRectF] = []
-        pad = 12
-        for t in self.targets:
-            tx, ty, tw, th = t.rect
-            tx -= origin.x()
-            ty -= origin.y()
-            local_rects.append(QRectF(tx - pad, ty - pad, tw + 2 * pad, th + 2 * pad))
+        local_rects = self._local_rects()
 
         # 1. Dim the rest of the screen — punch holes for every target.
         if self.dim_background:
@@ -199,7 +252,9 @@ class HighlightOverlay(QWidget):
             pulse_offset = 0
         w = self.outline_width + pulse_offset
 
-        for r in local_rects:
+        for i, r in enumerate(local_rects):
+            if i in self._clicked:
+                continue
             p.setBrush(Qt.BrushStyle.NoBrush)
             # Outer black halo
             p.setPen(QPen(QColor(0, 0, 0, 230), w + 6, Qt.PenStyle.SolidLine,
@@ -228,6 +283,8 @@ class HighlightOverlay(QWidget):
         radius = 22
 
         for i, r in enumerate(rects, start=1):
+            if i - 1 in self._clicked:
+                continue
             # Anchor at the top-left corner of the outline rect, overlapping it
             cx = r.left()
             cy = r.top()

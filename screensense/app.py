@@ -221,6 +221,9 @@ class ScreenSenseApp(QObject):
         self.act_region_ask.triggered.connect(self._capture_region_and_ask)
         self.act_region_quiz = QAction("Quiz mode on a region…")
         self.act_region_quiz.triggered.connect(self._capture_region_and_quiz)
+        self.act_highlight = QAction("Highlight answers on screen", checkable=True)
+        self.act_highlight.setChecked(self.config.highlight_enabled)
+        self.act_highlight.toggled.connect(self._toggle_highlight)
         self.act_settings = QAction("Settings…")
         self.act_settings.triggered.connect(self._open_settings)
         self.act_version = QAction(f"ScreenSense {VERSION_TEXT}")
@@ -239,6 +242,7 @@ class ScreenSenseApp(QObject):
         menu.addAction(self.act_region_quiz)
         menu.addSeparator()
         menu.addMenu(self.provider_menu)
+        menu.addAction(self.act_highlight)
         menu.addAction(self.act_settings)
         menu.addSeparator()
         menu.addAction(self.act_version)
@@ -528,6 +532,12 @@ class ScreenSenseApp(QObject):
         except Exception:
             pass
 
+    def _toggle_highlight(self, enabled: bool) -> None:
+        self.config.highlight_enabled = enabled
+        self.config.save()
+        if not enabled:
+            self._dismiss_highlight()
+
     def _open_settings(self) -> None:
         """Open the settings dialog; apply hotkey + output changes on accept."""
         from .settings_dialog import SettingsDialog
@@ -630,8 +640,13 @@ class ScreenSenseApp(QObject):
         # desktop coordinates.
         self._quiz_origin = frame.origin
         self._last_quiz_image = frame.image
-        worker, thread = run_quiz_analysis(self.provider, frame.image)
+        worker, thread = self._quiz_worker(frame.image)
         self._start_request(worker, thread, self._on_quiz_located)
+
+    def _quiz_worker(self, image):
+        # Text positions are only needed to draw highlights, and take seconds.
+        boxes = None if self.config.highlight_enabled else []
+        return run_quiz_analysis(self.provider, image, boxes)
 
     def _capture_region_and_ask(self) -> None:
         """Show region picker, then ask Claude about just that region."""
@@ -670,7 +685,7 @@ class ScreenSenseApp(QObject):
             self.panel.show_thinking("Finding the correct answer…")
         self._quiz_origin = cropped.origin   # see _start_quiz
         self._last_quiz_image = cropped.image
-        worker, thread = run_quiz_analysis(self.provider, cropped.image)
+        worker, thread = self._quiz_worker(cropped.image)
         self._start_request(worker, thread, self._on_quiz_located)
 
     def _on_quiz_located(self, result) -> None:
@@ -796,6 +811,9 @@ class ScreenSenseApp(QObject):
         self.panel.body.setPlainText(answer_text)
         self.panel.finish()
 
+        if not self.config.highlight_enabled:
+            return
+
         # Build the highlight overlay from whichever answers we could locate
         targets: list[HighlightTarget] = []
         for ans in result.answers:
@@ -859,7 +877,8 @@ class ScreenSenseApp(QObject):
 
         # Note on match quality only matters for the on-screen highlight; on
         # Telegram there's no highlight so we skip the "highlighted N of M" note.
-        if not self._telegram_mode() and result.matched_count < n:
+        if (self.config.highlight_enabled and not self._telegram_mode()
+                and result.matched_count < n):
             missed = n - result.matched_count
             lines.append("")
             if result.matched_count == 0:

@@ -51,7 +51,9 @@ sent = []
 T.send_to_telegram = lambda tok, chat, text: sent.append(text)
 app = A.ScreenSenseApp.__new__(A.ScreenSenseApp)
 QObject.__init__(app)
-app.config = NS(output_mode="screen", telegram_token="t", telegram_chat_id="c")
+app.config = NS(output_mode="screen", telegram_token="t", telegram_chat_id="c",
+                highlight_enabled=True, highlight_dim_background=True, highlight_pulse=True,
+                highlight_color_rgb=(255, 230, 0), highlight_outline_width=8, save=lambda: None)
 app.provider = Provider(); app.conversation = Conversation(); app.panel = AnswerPanel()
 app._active_highlight = None
 app._init_request_state()
@@ -111,6 +113,27 @@ class RequestFlow(unittest.TestCase):
             assert Screen.shots == 0 and not opened
             app.act_ask.trigger(); spin(0.4)
             assert Screen.shots == 1
+        """)
+
+    def test_highlight_can_be_turned_off(self):
+        self.check("""
+            import json
+            import screensense.ocr as O
+            from screensense.capture import OcrBox
+            from screensense.quiz import QuizWorker
+            QuizWorker._save_diagnostics = lambda self, png: None
+            reads = []
+            O.ocr_full_detail = lambda img, should_stop=None: reads.append(1) or [OcrBox("C. 10", 5, 5, 20, 10)]
+            app.provider.complete_json = lambda **k: json.dumps({
+                "found_question": True, "question": "q", "answers": [{"letter": "C", "text": "C. 10"}]})
+            app._capture_and_quiz(); spin(1)
+            assert app._active_highlight is not None and len(reads) == 1
+            app._toggle_highlight(False)
+            assert app._active_highlight is None and app.config.highlight_enabled is False
+            app._capture_and_quiz(); spin(1)
+            text = app.panel.body.toPlainText()
+            assert app._active_highlight is None and len(reads) == 1
+            assert "Correct answer (C): C. 10" in text and "locate" not in text, text
         """)
 
     def test_two_quick_presses_make_one_capture(self):
