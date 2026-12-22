@@ -10,6 +10,7 @@ from PySide6.QtWidgets import QApplication, QDialog, QMenu, QMessageBox, QSystem
 
 from pynput import keyboard
 
+from . import VERSION_TEXT
 from .config import Config
 from .highlight import HighlightOverlay, HighlightTarget
 from .llm_client import Conversation, ask_about_screen, ask_followup, make_client
@@ -225,6 +226,8 @@ class ScreenSenseApp(QObject):
         self.act_toggle.toggled.connect(self._toggle_auto)
         self.act_settings = QAction("Settings…")
         self.act_settings.triggered.connect(self._open_settings)
+        self.act_version = QAction(f"ScreenSense {VERSION_TEXT}")
+        self.act_version.setEnabled(False)
         self.act_quit = QAction("Quit")
         self.act_quit.triggered.connect(self._quit)
 
@@ -242,6 +245,7 @@ class ScreenSenseApp(QObject):
         menu.addAction(self.act_toggle)
         menu.addAction(self.act_settings)
         menu.addSeparator()
+        menu.addAction(self.act_version)
         menu.addAction(self.act_quit)
         self.tray.setContextMenu(menu)
         self.tray.activated.connect(self._on_tray_click)

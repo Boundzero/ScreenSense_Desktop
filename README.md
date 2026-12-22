@@ -113,7 +113,7 @@ python build_all.py
 ```
 
 This produces:
-- `dist/ScreenSense.exe` — the portable app (~50 MB)
+- `dist/ScreenSense.exe` — the portable app (~180 MB). Its build number is the git commit count; see it at the bottom of the tray menu, in the log, or in Windows under Properties → Details
 - `dist/ScreenSenseInstaller.exe` — the installer with `ScreenSense.exe` bundled inside (~70 MB)
 
 Ship `ScreenSenseInstaller.exe`. That's the only file your users need.
