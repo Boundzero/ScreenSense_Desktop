@@ -38,6 +38,33 @@ class HighlightTarget:
     label: str                         # what to show in the caption ("A. Paris")
 
 
+def screen_at(x: float, y: float):
+    """The monitor containing a physical-pixel desktop position.
+
+    Each monitor has its own scale. Qt keeps a monitor's top-left at its
+    physical position and divides only its size by the scale.
+    """
+    for screen in QGuiApplication.screens():
+        g, dpr = screen.geometry(), screen.devicePixelRatio()
+        if (g.x() <= x < g.x() + g.width() * dpr
+                and g.y() <= y < g.y() + g.height() * dpr):
+            return screen
+    return QGuiApplication.primaryScreen()
+
+
+def to_logical(rect: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+    """Physical desktop pixels (mss/OCR) to Qt logical coordinates."""
+    x, y, w, h = rect
+    screen = screen_at(x + w / 2, y + h / 2)
+    origin, dpr = screen.geometry().topLeft(), screen.devicePixelRatio()
+    return (
+        round(origin.x() + (x - origin.x()) / dpr),
+        round(origin.y() + (y - origin.y()) / dpr),
+        round(w / dpr),
+        round(h / dpr),
+    )
+
+
 class HighlightOverlay(QWidget):
     """Transparent fullscreen overlay highlighting one or more rectangles."""
 
@@ -58,27 +85,10 @@ class HighlightOverlay(QWidget):
         if not targets:
             raise ValueError("HighlightOverlay needs at least one target")
 
-        # Convert target rects from PHYSICAL pixels (what mss/OCR emitted) to
-        # Qt logical pixels (what we draw in). On a 150%-scaled display this
-        # divides every coordinate by 1.5; on a 100% display it's a no-op.
-        primary = QGuiApplication.primaryScreen()
-        self._dpr = primary.devicePixelRatio()
-        if self._dpr != 1.0:
-            converted = []
-            for t in targets:
-                px, py, pw, ph = t.rect
-                converted.append(HighlightTarget(
-                    rect=(
-                        round(px / self._dpr),
-                        round(py / self._dpr),
-                        round(pw / self._dpr),
-                        round(ph / self._dpr),
-                    ),
-                    label=t.label,
-                ))
-            self.targets = converted
-        else:
-            self.targets = targets
+        self.targets = [HighlightTarget(rect=to_logical(t.rect), label=t.label)
+                        for t in targets]
+        x, y, w, h = targets[0].rect
+        screen = screen_at(x + w / 2, y + h / 2)
 
         self.question = question
         self.explanation = explanation
@@ -96,8 +106,10 @@ class HighlightOverlay(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
 
-        # Cover the full virtual screen (all monitors)
-        full = QGuiApplication.primaryScreen().virtualGeometry()
+        # Cover the monitor showing the answer. One window can't span monitors
+        # with different scales: Qt would draw it at a single scale.
+        full = screen.geometry()
+        self.setScreen(screen)
         self.setGeometry(full)
 
         # Dismiss button

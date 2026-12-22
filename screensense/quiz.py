@@ -16,7 +16,10 @@ from __future__ import annotations
 
 import json
 import re
+import unicodedata
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from difflib import SequenceMatcher
 from typing import Optional
 
 from PIL import Image
@@ -126,75 +129,95 @@ class QuizResult:
         return sum(1 for a in self.answers if a.highlight_rect is not None)
 
 
-def _normalize(s: str) -> str:
-    """Aggressive normalization for fuzzy text matching."""
-    s = s.lower()
-    s = re.sub(r"\s+", " ", s)
-    s = re.sub(r"[^\w\s]", "", s)
-    return s.strip()
+# "A. ", "(b) ", "3) " ... but not the "3." of "3.14".
+_PREFIX = re.compile(r"^\s*[(\[]?([A-Za-z]|\d{1,2})\s*[.):\]](?!\d)\s*")
+_PREFIX_TIGHT = re.compile(r"^\s*[(\[]?([A-Za-z])\s*[.):\]]\s*")   # OCR's "C.10"
+
+
+def _split_prefix(text: str) -> tuple[str, str]:
+    """Split "B. Paris" into ("b", "Paris"). The letter is "" if there is none."""
+    text = unicodedata.normalize("NFKC", text)
+    m = _PREFIX_TIGHT.match(text) or _PREFIX.match(text)
+    return (m.group(1).lower(), text[m.end():]) if m else ("", text)
+
+
+def _compact(text: str) -> str:
+    """Lowercase without spaces (OCR often loses them). Symbols are kept, since
+    they can be the only difference between answers: C++ / C#, 5 / -5."""
+    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", text).lower())
+
+
+def _similarity(target: str, seen: str) -> float:
+    """How well on-screen text matches the answer, 0 to 1. Both compacted."""
+    if not target or not seen:
+        return 0.0
+    if target == seen:
+        return 1.0
+    matcher = SequenceMatcher(None, target, seen, autojunk=False)
+    score = matcher.ratio()
+    # First line of an answer that wraps onto several lines.
+    if 10 <= len(seen) < len(target):
+        shared = sum(b.size for b in matcher.get_matching_blocks())
+        score = max(score, 0.9 * shared / len(seen) if shared / len(seen) >= 0.85 else 0)
+    return score
+
+
+def _candidates(boxes: list[OcrBox]):
+    """Yield (letter, text, rect) for each box, and for each answer that OCR
+    split into several boxes on one row ("B." + "The Pacific" + "Ocean")."""
+    for box in boxes:
+        letter, rest = _split_prefix(box.text)
+        yield letter, rest, (box.x, box.y, box.width, box.height)
+        if not letter:
+            continue
+        # The "prefix" may be part of the answer, as in "C:\\Windows".
+        yield "", box.text, (box.x, box.y, box.width, box.height)
+        row = sorted((b for b in boxes if b is not box and b.x > box.x and _rows_overlap(b, box)),
+                     key=lambda b: b.x)
+        x, y, right, bottom = box.x, box.y, box.right, box.bottom
+        for b in row:
+            if _split_prefix(b.text)[0]:
+                break   # the next choice in a side-by-side layout
+            rest += " " + b.text
+            y, right, bottom = min(y, b.y), max(right, b.right), max(bottom, b.bottom)
+            yield letter, rest, (x, y, right - x, bottom - y)
 
 
 def locate_answer(answer_text: str, letter: Optional[str], ocr_boxes: list[OcrBox]) -> tuple[Optional[tuple[int, int, int, int]], str]:
-    """Find the OCR box(es) matching the correct answer.
+    """Find where the correct answer is on screen.
 
-    Returns (bbox, quality). bbox is (x, y, w, h) in screen coords or None.
+    Returns (bbox, quality). bbox is (x, y, w, h) in image coords or None. No
+    highlight is better than one on the wrong text, so weak matches are dropped.
     """
-    if not ocr_boxes:
+    text_letter, rest = _split_prefix(answer_text)
+    letter = re.sub(r"\W", "", str(letter or "")).lower() or text_letter
+    if text_letter and text_letter != letter:
+        rest = answer_text   # that wasn't a choice letter, it's part of the answer
+    target = _compact(rest) or _compact(answer_text)
+    if not target:
         return None, "none"
 
-    norm_target = _normalize(answer_text)
-    if not norm_target:
-        return None, "none"
+    best, best_score, best_sim = None, 0.0, 0.0
+    same_letter = []
+    for seen_letter, seen, rect in _candidates(ocr_boxes):
+        sim = _similarity(target, _compact(seen))
+        letter_ok = bool(letter) and seen_letter == letter
+        if letter_ok:
+            same_letter.append(rect)
+            needed = 0.4
+        else:
+            # "10" and "100" are 80% alike: short text has to match exactly.
+            needed = 1.0 if len(target) <= 4 else 0.7
+        score = sim + (0.2 if letter_ok else 0.0)
+        # On ties take the later box: choices come after the question.
+        if sim >= needed and score >= best_score:
+            best, best_score, best_sim = rect, score, sim
+    if best is not None:
+        return best, "exact" if best_sim >= 0.9 else "partial"
 
-    # Strip the leading letter prefix from the target if present, since OCR
-    # may split "A. Paris" into two boxes ("A." and "Paris").
-    target_no_prefix = re.sub(r"^[a-d0-9][\.\):]\s*", "", norm_target).strip()
-
-    # Strategy 1: find a single OCR box that contains most of the answer text.
-    best_box: Optional[OcrBox] = None
-    best_score = 0.0
-    for box in ocr_boxes:
-        norm_box = _normalize(box.text)
-        if not norm_box:
-            continue
-        # Score = fraction of target words present in this box.
-        target_words = set(target_no_prefix.split())
-        if not target_words:
-            continue
-        matched = sum(1 for w in target_words if w in norm_box)
-        score = matched / len(target_words)
-        if score > best_score:
-            best_score = score
-            best_box = box
-
-    if best_box is not None and best_score >= 0.7:
-        return ((best_box.x, best_box.y, best_box.width, best_box.height), "exact")
-
-    # Strategy 2: find a sequence of boxes on roughly the same row that together
-    # contain the target. Useful when OCR splits "B. The Pacific Ocean" into
-    # multiple boxes side-by-side.
-    if letter:
-        prefix_pattern = re.compile(rf"^\s*{re.escape(letter)}\s*[\.\):]\s*", re.I)
-        prefix_box = next(
-            (b for b in ocr_boxes if prefix_pattern.match(b.text)), None
-        )
-        if prefix_box:
-            # Collect boxes on the same row (overlapping vertically with prefix_box)
-            row_boxes = sorted(
-                [b for b in ocr_boxes if _rows_overlap(b, prefix_box)],
-                key=lambda b: b.x,
-            )
-            if row_boxes:
-                x = min(b.x for b in row_boxes)
-                y = min(b.y for b in row_boxes)
-                right = max(b.right for b in row_boxes)
-                bottom = max(b.bottom for b in row_boxes)
-                return ((x, y, right - x, bottom - y), "partial")
-
-    # Strategy 3: partial best-box match (50%+ words)
-    if best_box is not None and best_score >= 0.5:
-        return ((best_box.x, best_box.y, best_box.width, best_box.height), "partial")
-
+    # Text unreadable, but only one line on screen has the right letter.
+    if len({rect[:2] for rect in same_letter}) == 1:
+        return same_letter[-1], "partial"
     return None, "none"
 
 
@@ -225,54 +248,30 @@ class QuizWorker(QObject):
     def run(self) -> None:
         import sys
         try:
-            # Run OCR on the worker thread if the caller didn't pre-compute it.
-            # This is critical for crash-free operation: onnxruntime sessions are
-            # bound to the thread that created them.
-            if self.ocr_boxes is None:
-                from .ocr import ocr_image_with_positions
-                self.ocr_boxes = ocr_image_with_positions(self.image)
-
             png = to_png_bytes(self.image)
-
-            # Save the image we're about to send to disk for diagnostic purposes.
-            # This is the ONLY way to confirm what the model actually received
-            # when something looks wrong — image bytes can't be inspected from
-            # logs alone.
-            try:
-                import time as _time
-                from pathlib import Path
-                if getattr(sys, "frozen", False):
-                    diag_dir = Path(sys.executable).parent / "diagnostics"
-                else:
-                    diag_dir = Path.cwd() / "diagnostics"
-                diag_dir.mkdir(exist_ok=True)
-                # Keep only the last quiz capture — overwrite each time.
-                diag_path = diag_dir / "last_quiz_capture.png"
-                diag_path.write_bytes(png)
-                print(f"[ScreenSense quiz] saved capture to {diag_path} "
-                      f"(image size {self.image.size}, "
-                      f"OCR found {len(self.ocr_boxes)} text boxes)",
-                      file=sys.stderr, flush=True)
-                # Log a sample of detected OCR text so we can tell what's
-                # actually in the image even without opening the PNG.
-                if self.ocr_boxes:
-                    sample = " | ".join(b.text for b in self.ocr_boxes[:10])
-                    print(f"[ScreenSense quiz] OCR sample: {sample[:300]}",
-                          file=sys.stderr, flush=True)
-            except Exception as _e:
-                print(f"[ScreenSense quiz] couldn't save diagnostic: {_e}",
-                      file=sys.stderr, flush=True)
-
-            text = self.provider.complete_json(
-                image_png=png,
-                user_text="Analyze this question and return the JSON response.",
-                system_prompt=QUIZ_SYSTEM_PROMPT,
-                # 4000 tokens comfortably covers long technical questions (CCNA,
-                # legal/medical scenarios, code review questions) with multiple
-                # multi-line answer choices plus rationales. 1000 was too tight
-                # and caused mid-string truncation that broke the JSON.
-                max_tokens=4000,
-            )
+            # Ask the model and read the screen at the same time; on a large
+            # desktop OCR takes several seconds. OCR stays on this thread,
+            # because onnxruntime sessions are bound to the thread that made them.
+            with ThreadPoolExecutor(1) as pool:
+                reply = pool.submit(
+                    self.provider.complete_json,
+                    image_png=png,
+                    user_text="Analyze this question and return the JSON response.",
+                    system_prompt=QUIZ_SYSTEM_PROMPT,
+                    # 4000 tokens comfortably covers long technical questions (CCNA,
+                    # legal/medical scenarios, code review questions) with multiple
+                    # multi-line answer choices plus rationales. 1000 was too tight
+                    # and caused mid-string truncation that broke the JSON.
+                    max_tokens=4000,
+                )
+                if self.ocr_boxes is None:
+                    from .ocr import ocr_full_detail
+                    self.ocr_boxes = ocr_full_detail(
+                        self.image,
+                        should_stop=lambda: reply.done() and reply.exception() is not None,
+                    )
+                self._save_diagnostics(png)
+                text = reply.result()
 
             # Log the raw response to stderr for debugging.
             print(f"[ScreenSense quiz] raw response from "
@@ -389,6 +388,31 @@ class QuizWorker(QObject):
                   f"Humanized message: {msg}",
                   file=sys.stderr, flush=True)
             self.failed.emit(msg)
+
+    def _save_diagnostics(self, png: bytes) -> None:
+        """Save the image we sent, overwriting the last one. This is the only
+        way to confirm what the model received when something looks wrong."""
+        import sys
+        from pathlib import Path
+        try:
+            if getattr(sys, "frozen", False):
+                diag_dir = Path(sys.executable).parent / "diagnostics"
+            else:
+                diag_dir = Path.cwd() / "diagnostics"
+            diag_dir.mkdir(exist_ok=True)
+            diag_path = diag_dir / "last_quiz_capture.png"
+            diag_path.write_bytes(png)
+            print(f"[ScreenSense quiz] saved capture to {diag_path} "
+                  f"(image size {self.image.size}, "
+                  f"OCR found {len(self.ocr_boxes)} text boxes)",
+                  file=sys.stderr, flush=True)
+            if self.ocr_boxes:
+                sample = " | ".join(b.text for b in self.ocr_boxes[:10])
+                print(f"[ScreenSense quiz] OCR sample: {sample[:300]}",
+                      file=sys.stderr, flush=True)
+        except Exception as e:
+            print(f"[ScreenSense quiz] couldn't save diagnostic: {e}",
+                  file=sys.stderr, flush=True)
 
     @staticmethod
     def _parse_json(text: str) -> Optional[dict]:

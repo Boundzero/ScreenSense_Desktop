@@ -14,9 +14,10 @@ exchange for crash-free behavior.
 """
 from __future__ import annotations
 
+import os
 import sys
 import threading
-from typing import Optional, TYPE_CHECKING
+from typing import Callable, Optional, TYPE_CHECKING
 
 from PIL import Image
 
@@ -38,7 +39,9 @@ def _get_or_create_engine() -> Optional[object]:
     # to block other threads' lookups while this one initializes.
     try:
         from rapidocr_onnxruntime import RapidOCR
-        engine = RapidOCR()
+        # More threads than this makes it slower, not faster. The default 2000 px
+        # side limit would shrink the strips used by ocr_full_detail().
+        engine = RapidOCR(intra_op_num_threads=min(8, os.cpu_count() or 4), max_side_len=8000)
         print("[ScreenSense] text recognition ready", file=sys.stderr, flush=True)
     except Exception as e:
         print(f"[ScreenSense] text recognition unavailable: {type(e).__name__}: {e}",
@@ -56,21 +59,74 @@ def ocr_image_with_positions(img: Image.Image) -> list["OcrBox"]:
 
     Safe to call from any thread. The engine is created lazily per-thread.
     """
-    from .watcher import OcrBox
-
     engine = _get_or_create_engine()
     if engine is None:
         return []
 
     # Downscale for OCR speed, remember the scale factor to map boxes back.
-    orig_w, orig_h = img.size
     small = img.copy()
     small.thumbnail((1280, 720), Image.LANCZOS)
-    scale_x = orig_w / small.width
-    scale_y = orig_h / small.height
+    return _read(engine, small, img.width / small.width, img.height / small.height)
+
+
+# Full-detail OCR: strip height and overlap in pixels. The overlap has to be
+# taller than a line of text, so every line is whole in at least one strip.
+_STRIP_H = 1000
+_STRIP_OVERLAP = 100
+
+
+def ocr_full_detail(
+    img: Image.Image, should_stop: Callable[[], bool] = lambda: False,
+) -> list["OcrBox"]:
+    """Like ocr_image_with_positions(), but able to read a whole large desktop.
+
+    That one shrinks everything to 1280x720, which makes normal text on a 4K or
+    multi-monitor capture unreadable. This one takes seconds rather than a
+    fraction of one, so it's for on-demand use only.
+    """
+    engine = _get_or_create_engine()
+    if engine is None:
+        return []
+
+    scale = 1.0 if img.width * img.height <= 6_000_000 else 0.75
+    if scale != 1.0:
+        img = img.resize((int(img.width * scale), int(img.height * scale)), Image.LANCZOS)
+
+    boxes: list["OcrBox"] = []
+    top = 0
+    while not should_stop():
+        bottom = min(top + _STRIP_H, img.height)
+        if img.height - bottom < _STRIP_OVERLAP * 2:
+            bottom = img.height   # no sliver at the end
+        strip = img.crop((0, top, img.width, bottom))
+        for box in _read(engine, strip, 1 / scale, 1 / scale):
+            # Text touching a cut edge is incomplete; the other strip has it whole.
+            cut_top = top > 0 and box.y * scale <= 3
+            cut_bottom = bottom < img.height and box.bottom * scale >= strip.height - 3
+            if cut_top or cut_bottom:
+                continue
+            box.y += int(top / scale)
+            if not any(_same_place(box, b) for b in boxes):
+                boxes.append(box)
+        if bottom == img.height:
+            break
+        top = bottom - _STRIP_OVERLAP
+    return boxes
+
+
+def _same_place(a: "OcrBox", b: "OcrBox") -> bool:
+    w = min(a.right, b.right) - max(a.x, b.x)
+    h = min(a.bottom, b.bottom) - max(a.y, b.y)
+    return w > 0 and h > 0 and w * h >= 0.6 * min(a.width * a.height, b.width * b.height)
+
+
+def _read(engine, img: Image.Image, scale_x: float, scale_y: float) -> list["OcrBox"]:
+    """OCR one image as is, multiplying the box coordinates by the scales."""
+    from .watcher import OcrBox
 
     try:
-        result, _ = engine(small)
+        # use_cls detects upside-down text, which screens don't have.
+        result, _ = engine(img, use_cls=False)
     except Exception:
         return []
     if not result:

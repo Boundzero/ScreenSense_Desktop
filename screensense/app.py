@@ -662,9 +662,12 @@ class ScreenSenseApp(QObject):
 
         # OCR happens inside the worker thread now — this avoids cross-thread
         # access of the onnxruntime session that would crash the app on Windows.
+        # OCR boxes come back in image coordinates; the origin turns them into
+        # desktop coordinates.
+        self._quiz_origin = frame.origin
         self._last_quiz_image = frame.image
         worker, thread = run_quiz_analysis(self.provider, frame.image)
-        self._start_request(worker, thread, self._on_quiz_finished)
+        self._start_request(worker, thread, self._on_quiz_located)
 
     def _capture_region_and_ask(self) -> None:
         """Show region picker, then ask Claude about just that region."""
@@ -701,26 +704,14 @@ class ScreenSenseApp(QObject):
             self._telegram_notice("📸 ScreenSense captured a region — finding the answer…")
         else:
             self.panel.show_thinking("Finding the correct answer…")
-        # OCR happens inside the worker thread — see _start_quiz comment.
-        # OCR boxes will be in the cropped image's coordinate space; we shift
-        # the final highlight rects back to screen coords using the offset
-        # we stash on self below.
-        self._pending_region_offset = (x, y)
+        self._quiz_origin = cropped.origin   # see _start_quiz
         self._last_quiz_image = cropped.image
         worker, thread = run_quiz_analysis(self.provider, cropped.image)
-        self._start_request(worker, thread, self._on_region_quiz_finished)
+        self._start_request(worker, thread, self._on_quiz_located)
 
-    def _on_region_quiz_finished(self, result) -> None:
-        """Bound-method slot for region-quiz results. Runs on the main thread."""
-        off_x, off_y = getattr(self, "_pending_region_offset", (0, 0))
-        for ans in result.answers:
-            if ans.highlight_rect is not None:
-                x, y, w, h = ans.highlight_rect
-                ans.highlight_rect = (x + off_x, y + off_y, w, h)
-        self._on_quiz_finished(result)
-
-    def _on_quiz_finished_with_offset(self, result, off_x: int, off_y: int) -> None:
-        """Legacy entry point — preserved in case anything else calls it."""
+    def _on_quiz_located(self, result) -> None:
+        """Convert highlight rects from image to desktop coordinates."""
+        off_x, off_y = self._quiz_origin
         for ans in result.answers:
             if ans.highlight_rect is not None:
                 x, y, w, h = ans.highlight_rect
@@ -762,7 +753,7 @@ class ScreenSenseApp(QObject):
                 }
                 raw = sct.grab(clipped)
                 img = Image.frombytes("RGB", raw.size, raw.rgb)
-            return Frame(image=img, timestamp=_time.time())
+            return Frame(image=img, timestamp=_time.time(), origin=(left, top))
         except Exception as e:
             import traceback
             print(f"[ScreenSense] _grab_region failed:\n"

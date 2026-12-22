@@ -71,6 +71,9 @@ class Frame:
     interesting_hits: list[str] = field(default_factory=list)
     ocr_boxes: list[OcrBox] = field(default_factory=list)   # populated on demand
     quiz_likely: bool = False
+    # Where the image's top-left pixel is on the desktop. Not (0, 0) for a region,
+    # or when a monitor sits left of or above the main one.
+    origin: tuple[int, int] = (0, 0)
 
 
 def to_png_bytes(img: Image.Image, max_side: int = 1568) -> bytes:
@@ -115,7 +118,8 @@ class ScreenWatcher(QObject):
                 monitor = sct.monitors[0]
                 raw = sct.grab(monitor)
                 img = Image.frombytes("RGB", raw.size, raw.rgb)
-                return Frame(image=img, timestamp=time.time())
+                return Frame(image=img, timestamp=time.time(),
+                             origin=(monitor["left"], monitor["top"]))
         except Exception as e:
             print(f"[ScreenSense] grab_now failed: {type(e).__name__}: {e}",
                   file=sys.stderr)
