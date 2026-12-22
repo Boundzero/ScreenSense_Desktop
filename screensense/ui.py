@@ -171,6 +171,10 @@ class AnswerPanel(Card):
         self.input.setEnabled(True)
 
     def _send(self) -> None:
+        # Enter in the text box lands here too, even while the button is
+        # disabled. Keep what was typed until the current answer is done.
+        if not self.send_btn.isEnabled():
+            return
         q = self.input.text().strip()
         if not q:
             return

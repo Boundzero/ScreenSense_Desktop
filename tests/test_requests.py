@@ -1,0 +1,130 @@
+"""App-level request flow: fresh captures, overlapping requests, remote triggers.
+
+The overlap test runs in a child process because the bug it guards against
+(dropping a running QThread) aborts the interpreter.
+"""
+import os
+import subprocess
+import sys
+import textwrap
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+
+PRELUDE = """
+import os, sys, time
+from types import SimpleNamespace as NS
+from PIL import Image
+from PySide6.QtCore import QEventLoop, QObject, QTimer
+from PySide6.QtWidgets import QApplication
+qt = QApplication([])
+import screensense.app as A
+import screensense.telegram as T
+from screensense.providers import Conversation
+from screensense.ui import AnswerPanel
+from screensense.watcher import Frame
+
+class Provider:
+    display_name = "Fake"; model = "m"
+    def __init__(self): self.seen = []
+    def stream(self, conv, system, max_tokens=0):
+        turn = conv.turns[-1]
+        self.seen.append(turn)
+        for _ in range(4):
+            time.sleep(0.1)
+            yield (turn.text or "shot") + " "
+
+class Watcher:
+    shots = 0
+    fail = False
+    def grab_now(self):
+        Watcher.panel_visible = app.panel.isVisible()
+        if self.fail: return None
+        Watcher.shots += 1
+        return Frame(image=Image.new("RGB", (40, 30), (Watcher.shots, 0, 0)), timestamp=0)
+
+sent = []
+T.send_to_telegram = lambda tok, chat, text: sent.append(text)
+app = A.ScreenSenseApp.__new__(A.ScreenSenseApp)
+QObject.__init__(app)
+app.config = NS(output_mode="screen", telegram_token="t", telegram_chat_id="c")
+app.provider = Provider(); app.conversation = Conversation(); app.panel = AnswerPanel()
+app.watcher = Watcher(); app.active_toast = None; app._active_highlight = None
+app._init_request_state()
+
+def spin(sec):
+    # Not qt.quit(): that closes every window.
+    loop = QEventLoop(); QTimer.singleShot(int(sec * 1000), loop.quit); loop.exec()
+"""
+
+
+def run_child(body: str) -> subprocess.CompletedProcess:
+    env = dict(os.environ, QT_QPA_PLATFORM="offscreen", PYTHONIOENCODING="utf-8")
+    code = PRELUDE + textwrap.dedent(body) + "\nprint('SURVIVED', flush=True)\nos._exit(0)\n"
+    return subprocess.run([sys.executable, "-c", code], cwd=ROOT, env=env, timeout=45,
+                          capture_output=True, text=True, encoding="utf-8")
+
+
+class RequestFlow(unittest.TestCase):
+    def check(self, body):
+        r = run_child(body)
+        self.assertIn("SURVIVED", r.stdout, f"exit {r.returncode}\n{r.stdout}\n{r.stderr}")
+
+    def test_overlapping_requests_keep_only_the_newest(self):
+        self.check("""
+            app._handle_followup("first")
+            QTimer.singleShot(150, lambda: app._handle_followup("second"))
+            spin(1.5)
+            text = app.panel.body.toPlainText()
+            assert text.endswith("second second second second "), text
+            assert [t.text for t in app.conversation.turns if t.role == "assistant"] == ["second " * 4]
+            assert not app._requests and app._current_request is None
+        """)
+
+    def test_every_capture_is_a_new_screenshot_without_our_panel(self):
+        self.check("""
+            app.panel.show()
+            app._capture_and_ask(); spin(1.0)
+            assert Watcher.panel_visible is False
+            assert app.panel.isVisible()
+            app._capture_and_ask(); spin(1.0)
+            a, b = app.provider.seen
+            assert Watcher.shots == 2 and a.image_png != b.image_png
+        """)
+
+    def test_two_quick_presses_make_one_capture(self):
+        self.check("""
+            app._capture_and_ask(); app._capture_and_ask(); spin(1.0)
+            assert Watcher.shots == 1 and len(app.provider.seen) == 1
+        """)
+
+    def test_failed_remote_capture_does_not_redirect_the_next_answer(self):
+        self.check("""
+            Watcher.fail = True
+            assert app._handle_remote_trigger("ask") == (True, ""); spin(0.4)
+            assert len(sent) == 1 and "Couldn't capture" in sent[0], sent
+            Watcher.fail = False
+            app._capture_and_ask(); spin(1.0)
+            assert len(sent) == 1 and "shot" in app.panel.body.toPlainText()
+        """)
+
+    def test_remote_answer_goes_to_telegram_then_resets(self):
+        self.check("""
+            app._handle_remote_trigger("ask"); spin(1.0)
+            assert sent[-1].startswith("shot") and not app._force_telegram
+            assert app.panel.body.toPlainText() == ""
+        """)
+
+    def test_enter_during_an_answer_keeps_the_typed_text(self):
+        self.check("""
+            asked = []
+            app.panel.ask_followup.connect(asked.append)
+            app.panel.input.setText("one"); app.panel._send()
+            app.panel.input.setText("two"); app.panel._send()
+            assert asked == ["one"] and app.panel.input.text() == "two"
+        """)
+
+
+if __name__ == "__main__":
+    unittest.main()
