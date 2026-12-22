@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
     QWizard, QWizardPage,
 )
 
+from . import VERSION_TEXT
 from . import payload
 from .drives import DriveInfo, list_removable_drives
 from .install_worker import InstallPlan, InstallWorker
@@ -746,7 +747,7 @@ class InstallerWizard(QWizard):
 
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("ScreenSense Installer")
+        self.setWindowTitle(f"ScreenSense Installer {VERSION_TEXT}")
         self.setWizardStyle(QWizard.WizardStyle.ModernStyle)
         self.setOption(QWizard.WizardOption.NoBackButtonOnLastPage, True)
         self.setOption(QWizard.WizardOption.NoCancelButtonOnLastPage, True)

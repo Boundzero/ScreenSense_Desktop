@@ -6,9 +6,14 @@
 # -*- mode: python ; coding: utf-8 -*-
 
 import os
+import sys
 from PyInstaller.utils.hooks import collect_submodules
 
 block_cipher = None
+
+sys.path.insert(0, SPECPATH)
+from build_version import stamp
+version_info, build_file = stamp('installer', 'ScreenSense Installer')
 
 ICON_PATH = 'icon.ico' if os.path.exists('icon.ico') else None
 
@@ -59,4 +64,7 @@ exe = EXE(
     runtime_tmpdir=None,
     console=False,
     icon=ICON_PATH,
+    version=version_info,
 )
+
+build_file.unlink()
