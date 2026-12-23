@@ -53,7 +53,7 @@ class Config:
     # Stored as {provider_id: {"base_url": "..."}}.
     extras: dict = field(default_factory=dict)
 
-    # Hotkeys and watcher behavior
+    # Hotkeys
     hotkey: str = "ctrl+shift+space"
     quiz_hotkey: str = "ctrl+shift+q"
     region_hotkey: str = "ctrl+shift+r"
@@ -66,8 +66,6 @@ class Config:
     quiz_hotkey_mouse: str = ""
     region_hotkey_mouse: str = ""
     region_quiz_hotkey_mouse: str = ""
-    poll_fps: float = 2.0
-    auto_suggest: bool = True
 
     # Output routing. "screen" = normal on-screen panel/overlay.
     # "telegram" = send answers to a Telegram chat, suppress on-screen UI
@@ -87,6 +85,7 @@ class Config:
     trigger_server_token: str = ""       # auto-generated when enabled
 
     # Highlight overlay accessibility settings
+    highlight_enabled: bool = True       # False = quiz answers only in the panel
     highlight_dim_background: bool = True
     highlight_pulse: bool = True
     highlight_outline_width: int = 8
@@ -137,6 +136,26 @@ class Config:
             provider_id in self.keys_plaintext
             or provider_id in self.keys_encrypted
         )
+
+    def store_key(self, provider_id: str, api_key: str, passphrase: Optional[str]) -> None:
+        """Save a provider's key, replacing any copy stored the other way.
+
+        Each key must exist in one form only: a leftover plaintext copy would
+        defeat the encryption, and is also the one that gets used.
+        """
+        if passphrase:
+            salt = base64.b64decode(self.salt_b64) if self.salt_b64 else None
+            enc, salt_b64 = encrypt_api_key(api_key, passphrase, salt=salt)
+            self.keys_encrypted[provider_id] = enc
+            self.salt_b64 = salt_b64
+            self.keys_plaintext.pop(provider_id, None)
+        else:
+            self.keys_plaintext[provider_id] = api_key
+            self.keys_encrypted.pop(provider_id, None)
+        if provider_id == "anthropic":
+            # Otherwise _migrate_legacy() would bring the old key back on load.
+            self.api_key_plaintext = None
+            self.api_key_encrypted = None
 
     def configured_providers(self) -> list[str]:
         """List of provider IDs the user has set up keys for."""

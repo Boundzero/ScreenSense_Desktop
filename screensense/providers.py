@@ -911,6 +911,15 @@ class OpenWebUIProvider(OpenAIProvider):
         # if no content ever arrives, we accumulate thinking chunks and
         # yield those at the end as a fallback (matches the non-streaming
         # path's behavior).
+        def _raise_if_error(chunk) -> None:
+            # A server that fails after it has started answering can't change
+            # the 200 status any more, so it reports the error in the stream.
+            err = chunk.get("error") if isinstance(chunk, dict) else None
+            if err:
+                if isinstance(err, dict):
+                    err = err.get("message") or err
+                raise RuntimeError(f"The server reported an error: {err}")
+
         def _iter():
             thinking_buffer: list[str] = []
             saw_any_content = False
@@ -926,6 +935,7 @@ class OpenWebUIProvider(OpenAIProvider):
                         chunk = _json.loads(line)
                     except _json.JSONDecodeError:
                         continue
+                    _raise_if_error(chunk)
                     if chunk.get("done"):
                         break
                     msg = chunk.get("message", {}) or {}
@@ -936,6 +946,13 @@ class OpenWebUIProvider(OpenAIProvider):
                 else:
                     # OpenAI streams Server-Sent Events with "data: " prefix.
                     if not line.startswith("data:"):
+                        # Some servers send the error as a bare JSON line.
+                        if line.startswith("{"):
+                            try:
+                                bare = _json.loads(line)
+                            except _json.JSONDecodeError:
+                                continue
+                            _raise_if_error(bare)
                         continue
                     payload = line[len("data:"):].strip()
                     if payload == "[DONE]":
@@ -944,6 +961,7 @@ class OpenWebUIProvider(OpenAIProvider):
                         chunk = _json.loads(payload)
                     except _json.JSONDecodeError:
                         continue
+                    _raise_if_error(chunk)
                     try:
                         delta_obj = chunk["choices"][0]["delta"]
                     except (KeyError, IndexError, TypeError):
@@ -966,6 +984,12 @@ class OpenWebUIProvider(OpenAIProvider):
                       f"{len(joined)} chars of 'thinking' — yielding that "
                       f"as fallback.", file=__import__("sys").stderr, flush=True)
                 yield joined
+            elif not saw_any_content:
+                raise RuntimeError(
+                    "The model returned an empty response. The server closed "
+                    "the reply without sending any text or an error. Check the "
+                    "server's log, or try again."
+                )
         return _iter()
 
     @staticmethod

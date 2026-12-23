@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (
     QLineEdit, QMessageBox, QVBoxLayout,
 )
 
-from .config import Config, encrypt_api_key, decrypt_api_key
+from .config import Config, decrypt_api_key
 from .providers import PROVIDERS
 from .ui import STYLE
 
@@ -615,12 +615,7 @@ def obtain_provider_and_key(config: Config) -> Optional[tuple[str, str, str, dic
     if dlg.result_tls_insecure:
         extras["tls_insecure"] = True
 
-    if dlg.result_passphrase:
-        enc, salt = encrypt_api_key(key, dlg.result_passphrase)
-        config.keys_encrypted[pid] = enc
-        config.salt_b64 = salt
-    else:
-        config.keys_plaintext[pid] = key
+    config.store_key(pid, key, dlg.result_passphrase)
     config.models[pid] = model
     if extras:
         config.extras[pid] = extras
@@ -644,17 +639,7 @@ def add_provider_dialog(config: Config, existing_passphrase: Optional[str]) -> b
     key = dlg.result_key
     model = dlg.result_model
 
-    if dlg.result_passphrase:
-        from base64 import b64decode
-        existing_salt = (
-            b64decode(config.salt_b64) if config.salt_b64 else None
-        )
-        enc, salt = encrypt_api_key(key, dlg.result_passphrase, salt=existing_salt)
-        config.keys_encrypted[pid] = enc
-        if not config.salt_b64:
-            config.salt_b64 = salt
-    else:
-        config.keys_plaintext[pid] = key
+    config.store_key(pid, key, dlg.result_passphrase)
     config.models[pid] = model
     # Build and persist extras dict (base URL plus Cloudflare Access if any).
     extras: dict = {}

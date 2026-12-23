@@ -85,7 +85,8 @@ def _excepthook(exc_type, exc_value, exc_tb) -> None:
 def main() -> int:
     _setup_logging()
     sys.excepthook = _excepthook
-    print(f"[ScreenSense] starting, log file: {_log_path()}", flush=True)
+    from screensense import VERSION_TEXT
+    print(f"[ScreenSense] {VERSION_TEXT} starting, log file: {_log_path()}", flush=True)
 
     from PySide6.QtWidgets import QApplication
     from screensense.app import ScreenSenseApp

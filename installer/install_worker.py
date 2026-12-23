@@ -142,8 +142,6 @@ class InstallWorker(QObject):
             "hotkey": "ctrl+shift+space",
             "quiz_hotkey": "ctrl+shift+q",
             "region_hotkey": "ctrl+shift+r",
-            "poll_fps": 2.0,
-            "auto_suggest": True,
         }
 
         if self.plan.passphrase:

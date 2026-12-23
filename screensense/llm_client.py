@@ -15,7 +15,7 @@ from typing import Optional
 from PySide6.QtCore import QObject, QThread, Signal
 
 from .providers import Conversation, Provider, Turn, make_provider
-from .watcher import to_png_bytes
+from .capture import to_png_bytes
 
 
 SYSTEM_PROMPT = """You are ScreenSense, a desktop assistant that analyzes screenshots.

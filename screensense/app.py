@@ -1,15 +1,18 @@
-"""Main application controller — wires tray, hotkey, watcher, API, and UI."""
+"""Main application controller — wires tray, hotkeys, capture, API, and UI."""
 from __future__ import annotations
 
 import sys
 from typing import Optional
 
-from PySide6.QtCore import QObject, QThread, Signal
+from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QIcon, QPixmap, QPainter, QFont
 from PySide6.QtWidgets import QApplication, QDialog, QMenu, QMessageBox, QSystemTrayIcon
 
 from pynput import keyboard
 
+from . import VERSION_TEXT
+from . import capture
+from .capture import Frame
 from .config import Config
 from .highlight import HighlightOverlay, HighlightTarget
 from .llm_client import Conversation, ask_about_screen, ask_followup, make_client
@@ -17,8 +20,7 @@ from .providers import PROVIDERS
 from .quiz import QuizResult, run_quiz_analysis
 from .region_picker import RegionPicker
 from .setup_dialog import obtain_provider_and_key, add_provider_dialog
-from .ui import AnswerPanel, Toast
-from .watcher import Frame, ScreenWatcher, start_watcher
+from .ui import AnswerPanel
 
 
 def _make_tray_icon() -> QIcon:
@@ -116,7 +118,60 @@ class HotkeyListener(QObject):
         self.start()
 
 
+# How long to wait between hiding our own windows and grabbing the screen, so
+# Windows has redrawn whatever was underneath them.
+CAPTURE_DELAY_MS = 120
+
+
+class _Request(QObject):
+    """One in-flight model request.
+
+    Keeps the worker and its QThread referenced until the thread has really
+    stopped: dropping the last reference to a running QThread aborts the whole
+    process. Also drops results that arrive after a newer request replaced this
+    one, including any that were already queued.
+    """
+    done = Signal(object)   # emits self once the thread has stopped
+
+    def __init__(self, worker, thread, on_finished, on_failed, on_chunk=None):
+        super().__init__()
+        self.worker, self.thread_ = worker, thread
+        self.active = True
+        self._cb_finished, self._cb_failed, self._cb_chunk = on_finished, on_failed, on_chunk
+        # Bound methods of a main-thread QObject + QueuedConnection: the worker
+        # emits from its own thread and the slots must run on the main one.
+        queued = Qt.ConnectionType.QueuedConnection
+        if on_chunk is not None:
+            worker.chunk.connect(self._on_chunk, queued)
+        worker.finished.connect(self._on_finished, queued)
+        worker.failed.connect(self._on_failed, queued)
+        worker.finished.connect(thread.quit)
+        worker.failed.connect(thread.quit)
+        thread.finished.connect(self._on_thread_finished, queued)
+
+    def _on_chunk(self, text) -> None:
+        if self.active:
+            self._cb_chunk(text)
+
+    def _on_finished(self, result) -> None:
+        if self.active:
+            self.active = False
+            self._cb_finished(result)
+
+    def _on_failed(self, msg) -> None:
+        if self.active:
+            self.active = False
+            self._cb_failed(msg)
+
+    def _on_thread_finished(self) -> None:
+        self.thread_.wait()
+        self.done.emit(self)
+
+
 class ScreenSenseApp(QObject):
+    # Emitted from the HTTP server's thread; handled on the main thread.
+    remote_triggered = Signal(str)
+
     def __init__(self, app: QApplication):
         super().__init__()
         self.app = app
@@ -146,8 +201,6 @@ class ScreenSenseApp(QObject):
             sys.exit(1)
 
         self.conversation = Conversation()
-        self.latest_frame: Optional[Frame] = None
-        self.active_toast: Optional[Toast] = None
 
         # UI surfaces
         self.panel = AnswerPanel()
@@ -168,11 +221,13 @@ class ScreenSenseApp(QObject):
         self.act_region_ask.triggered.connect(self._capture_region_and_ask)
         self.act_region_quiz = QAction("Quiz mode on a region…")
         self.act_region_quiz.triggered.connect(self._capture_region_and_quiz)
-        self.act_toggle = QAction("Auto-suggest on errors", checkable=True)
-        self.act_toggle.setChecked(self.config.auto_suggest)
-        self.act_toggle.toggled.connect(self._toggle_auto)
+        self.act_highlight = QAction("Highlight answers on screen", checkable=True)
+        self.act_highlight.setChecked(self.config.highlight_enabled)
+        self.act_highlight.toggled.connect(self._toggle_highlight)
         self.act_settings = QAction("Settings…")
         self.act_settings.triggered.connect(self._open_settings)
+        self.act_version = QAction(f"ScreenSense {VERSION_TEXT}")
+        self.act_version.setEnabled(False)
         self.act_quit = QAction("Quit")
         self.act_quit.triggered.connect(self._quit)
 
@@ -187,19 +242,14 @@ class ScreenSenseApp(QObject):
         menu.addAction(self.act_region_quiz)
         menu.addSeparator()
         menu.addMenu(self.provider_menu)
-        menu.addAction(self.act_toggle)
+        menu.addAction(self.act_highlight)
         menu.addAction(self.act_settings)
         menu.addSeparator()
+        menu.addAction(self.act_version)
         menu.addAction(self.act_quit)
         self.tray.setContextMenu(menu)
         self.tray.activated.connect(self._on_tray_click)
         self.tray.show()
-
-        # Watcher thread
-        self.watcher, self.watcher_thread = start_watcher(fps=self.config.poll_fps)
-        self.watcher.significant_change.connect(self._on_frame)
-        self.watcher.interesting_detected.connect(self._on_interesting)
-        self.watcher_thread.start()
 
         # Global hotkeys
         self.hotkey = HotkeyListener(
@@ -225,23 +275,34 @@ class ScreenSenseApp(QObject):
         self._refresh_mouse_bindings()
         self.mouse_hotkey.start()
 
-        # Worker references (Qt requires keeping them alive)
-        self._worker = None
-        self._worker_thread = None
-        self._quiz_worker = None
-        self._quiz_thread = None
+        self._init_request_state()
         self._active_highlight: Optional[HighlightOverlay] = None
         self._active_picker: Optional[RegionPicker] = None
-
-        # Per-request Telegram override. Set to True by remote-trigger
-        # requests just before emitting an action signal, so the output
-        # path routes to Telegram regardless of global output_mode. Cleared
-        # by the finish/fail handlers.
-        self._force_telegram: bool = False
 
         # Optional remote trigger server (opt-in via Settings).
         self.trigger_server = None
         self._maybe_start_trigger_server()
+
+    def _init_request_state(self) -> None:
+        # The request whose result we want, plus every request whose thread is
+        # still running (a replaced one finishes in the background).
+        self._current_request: Optional[_Request] = None
+        self._requests: set[_Request] = set()
+
+        # Per-request Telegram override: True while handling a remote trigger,
+        # so its answer goes to Telegram regardless of output_mode. Set when a
+        # request starts, cleared by the finish/fail handlers.
+        self._force_telegram: bool = False
+        self.remote_triggered.connect(
+            self._on_remote_triggered, Qt.ConnectionType.QueuedConnection)
+
+        # Pending full-screen capture: (action, remote).
+        self._pending_capture: Optional[tuple] = None
+        self._restore_panel = False
+        self._capture_timer = QTimer(self)
+        self._capture_timer.setSingleShot(True)
+        self._capture_timer.setInterval(CAPTURE_DELAY_MS)
+        self._capture_timer.timeout.connect(self._do_pending_capture)
 
     def _maybe_start_trigger_server(self) -> None:
         """Start the HTTP trigger server if enabled in config.
@@ -288,9 +349,8 @@ class ScreenSenseApp(QObject):
     def _handle_remote_trigger(self, action: str) -> tuple[bool, str]:
         """Called by the HTTP server when a web-page button is tapped.
 
-        Runs on the HTTP worker thread. We set the force-telegram flag
-        and emit the matching signal; signal delivery is QueuedConnection
-        so the actual capture + LLM call happens on the Qt main thread.
+        Runs on the HTTP worker thread, so it only emits a queued signal; the
+        capture and LLM call are started on the Qt main thread.
 
         Returns (ok, error_message). The web page displays the error to
         the user if ok=False.
@@ -298,15 +358,14 @@ class ScreenSenseApp(QObject):
         if not (self.config.telegram_token and self.config.telegram_chat_id):
             return (False, "Telegram is not configured on the host. "
                            "Set it up in Settings → Output.")
-        self._force_telegram = True
-        if action == "ask":
-            self.hotkey.ask_triggered.emit()
-        elif action == "quiz":
-            self.hotkey.quiz_triggered.emit()
-        else:
-            self._force_telegram = False
+        if action not in ("ask", "quiz"):
             return (False, f"Unknown action: {action}")
+        self.remote_triggered.emit(action)
         return (True, "")
+
+    def _on_remote_triggered(self, action: str) -> None:
+        self._schedule_capture(self._start_quiz if action == "quiz" else self._start_ask,
+                               remote=True)
 
     # --- frame & event handlers ---
 
@@ -426,36 +485,12 @@ class ScreenSenseApp(QObject):
             )
 
 
-    def _on_frame(self, frame: Frame) -> None:
-        self.latest_frame = frame
-
-    def _on_interesting(self, frame: Frame) -> None:
-        if not self.config.auto_suggest:
-            return
-        # In Telegram mode, the whole point is that nothing appears on screen.
-        # The auto-suggest toast is an on-screen prompt, and auto-firing to
-        # Telegram on every detected error would spam the chat. So we suppress
-        # auto-suggest entirely in Telegram mode — the user drives via hotkeys.
-        if self._telegram_mode():
-            return
-        if self.panel.isVisible():
-            return  # don't pester when user is already in a session
-        hits = ", ".join(frame.interesting_hits[:2])
-        toast = Toast(f"I see something that looks like an error:\n{hits}", "Analyze")
-        toast.clicked.connect(lambda: self._toast_clicked(toast, frame))
-        self.active_toast = toast
-        toast.show()
-
-    def _toast_clicked(self, toast: Toast, frame: Frame) -> None:
-        toast.fade_out()
-        self._ask_about(frame, question="There's likely an error on this screen. Identify it and explain how to fix it.")
-
     def _telegram_mode(self) -> bool:
         """True if answers should go to Telegram instead of the screen.
 
         Honors a per-request override (`_force_telegram`) so remote-trigger
         requests always route to Telegram regardless of global output_mode.
-        The override is set just before emitting a trigger signal and cleared
+        The override is set when a remotely triggered request starts and cleared
         when the request finishes (see _on_finished / _on_quiz_finished).
         """
         if getattr(self, "_force_telegram", False):
@@ -497,9 +532,11 @@ class ScreenSenseApp(QObject):
         except Exception:
             pass
 
-    def _toggle_auto(self, enabled: bool) -> None:
-        self.config.auto_suggest = enabled
+    def _toggle_highlight(self, enabled: bool) -> None:
+        self.config.highlight_enabled = enabled
         self.config.save()
+        if not enabled:
+            self._dismiss_highlight()
 
     def _open_settings(self) -> None:
         """Open the settings dialog; apply hotkey + output changes on accept."""
@@ -544,49 +581,54 @@ class ScreenSenseApp(QObject):
 
     # --- API request flow ---
 
-    def _get_capture_frame(self) -> Optional[Frame]:
-        """Get a frame for capture-based actions.
-
-        Prefers the most recent frame from the watcher (already perceptually
-        hashed). If the watcher hasn't produced one yet (first 1-2 seconds
-        of app startup, or watcher failing), fall back to a synchronous grab.
-        """
-        if self.latest_frame is not None:
-            return self.latest_frame
-        return self.watcher.grab_now()
-
     def _capture_and_ask(self) -> None:
-        frame = self._get_capture_frame()
-        if frame is None:
-            QMessageBox.warning(
-                None,
-                "ScreenSense — capture failed",
-                "Couldn't capture the screen. This usually means screen capture "
-                "is blocked (DRM-protected window in focus, or remote desktop "
-                "without screen capture permission). Try clicking on the desktop "
-                "first, then retry.",
-            )
-            return
-        self._reset_conversation()
-        self._ask_about(frame)
+        self._schedule_capture(self._start_ask)
 
     def _capture_and_quiz(self) -> None:
         """Find and highlight the correct answer to a question on screen."""
-        frame = self._get_capture_frame()
+        self._schedule_capture(self._start_quiz)
+
+    def _schedule_capture(self, action, remote: bool = False) -> None:
+        """Hide our own windows, then grab the screen and pass it to `action`.
+
+        This is the only way a full-screen capture starts, and always on a user
+        action. If called again before the grab, the newest call wins.
+        """
+        self._pending_capture = (action, remote)
+        self._dismiss_highlight()
+        if self.panel.isVisible():
+            self._restore_panel = True
+            self.panel.hide()
+        self._capture_timer.start()
+
+    def _do_pending_capture(self) -> None:
+        action, remote = self._pending_capture
+        self._pending_capture = None
+        frame = capture.grab_screen()
+        if self._restore_panel:
+            self._restore_panel = False
+            self.panel.show()
         if frame is None:
-            QMessageBox.warning(
-                None,
-                "ScreenSense — capture failed",
+            msg = (
                 "Couldn't capture the screen. This usually means screen capture "
                 "is blocked (DRM-protected window in focus, or remote desktop "
                 "without screen capture permission). Try clicking on the desktop "
-                "first, then retry.",
+                "first, then retry."
             )
+            if remote:
+                # Nobody may be at the computer; tell the phone instead.
+                self._telegram_notice(f"ScreenSense error: {msg}")
+            else:
+                QMessageBox.warning(None, "ScreenSense — capture failed", msg)
             return
+        self._force_telegram = remote
+        action(frame)
 
-        # Dismiss any existing highlight before starting a new one
-        self._dismiss_highlight()
+    def _start_ask(self, frame: Frame) -> None:
+        self._reset_conversation()
+        self._ask_about(frame)
 
+    def _start_quiz(self, frame: Frame) -> None:
         if self._telegram_mode():
             self._telegram_notice("📸 ScreenSense captured your screen — finding the answer…")
         else:
@@ -594,19 +636,17 @@ class ScreenSenseApp(QObject):
 
         # OCR happens inside the worker thread now — this avoids cross-thread
         # access of the onnxruntime session that would crash the app on Windows.
+        # OCR boxes come back in image coordinates; the origin turns them into
+        # desktop coordinates.
+        self._quiz_origin = frame.origin
         self._last_quiz_image = frame.image
-        worker, thread = run_quiz_analysis(self.provider, frame.image)
-        # Use QueuedConnection explicitly: signals emitted from a worker thread
-        # must be queued back to the main thread, otherwise the slot runs on
-        # the worker thread and Qt widget access crashes.
-        from PySide6.QtCore import Qt
-        worker.finished.connect(self._on_quiz_finished, Qt.ConnectionType.QueuedConnection)
-        worker.failed.connect(self._on_failed, Qt.ConnectionType.QueuedConnection)
-        worker.finished.connect(thread.quit)
-        worker.failed.connect(thread.quit)
-        thread.finished.connect(thread.deleteLater)
-        self._quiz_worker, self._quiz_thread = worker, thread
-        thread.start()
+        worker, thread = self._quiz_worker(frame.image)
+        self._start_request(worker, thread, self._on_quiz_located)
+
+    def _quiz_worker(self, image):
+        # Text positions are only needed to draw highlights, and take seconds.
+        boxes = None if self.config.highlight_enabled else []
+        return run_quiz_analysis(self.provider, image, boxes)
 
     def _capture_region_and_ask(self) -> None:
         """Show region picker, then ask Claude about just that region."""
@@ -629,6 +669,7 @@ class ScreenSenseApp(QObject):
         cropped = self._grab_region(x, y, w, h)
         if cropped is None:
             return
+        self._force_telegram = False
         self._reset_conversation()
         self._ask_about(cropped)
 
@@ -636,43 +677,20 @@ class ScreenSenseApp(QObject):
         cropped = self._grab_region(x, y, w, h)
         if cropped is None:
             return
+        self._force_telegram = False
         self._dismiss_highlight()
         if self._telegram_mode():
             self._telegram_notice("📸 ScreenSense captured a region — finding the answer…")
         else:
             self.panel.show_thinking("Finding the correct answer…")
-        # OCR happens inside the worker thread — see _capture_and_quiz comment.
-        # OCR boxes will be in the cropped image's coordinate space; we shift
-        # the final highlight rects back to screen coords using the offset
-        # we stash on self below.
-        self._pending_region_offset = (x, y)
+        self._quiz_origin = cropped.origin   # see _start_quiz
         self._last_quiz_image = cropped.image
-        worker, thread = run_quiz_analysis(self.provider, cropped.image)
-        # CRITICAL: use a bound method (not a lambda) so Qt knows the slot
-        # belongs to self (a QObject in the main thread) and queues delivery.
-        # Lambdas defined inline have no QObject parent and end up running
-        # on the emitting thread (the worker), which crashes hard when the
-        # slot touches Qt widgets.
-        from PySide6.QtCore import Qt
-        worker.finished.connect(self._on_region_quiz_finished, Qt.ConnectionType.QueuedConnection)
-        worker.failed.connect(self._on_failed, Qt.ConnectionType.QueuedConnection)
-        worker.finished.connect(thread.quit)
-        worker.failed.connect(thread.quit)
-        thread.finished.connect(thread.deleteLater)
-        self._quiz_worker, self._quiz_thread = worker, thread
-        thread.start()
+        worker, thread = self._quiz_worker(cropped.image)
+        self._start_request(worker, thread, self._on_quiz_located)
 
-    def _on_region_quiz_finished(self, result) -> None:
-        """Bound-method slot for region-quiz results. Runs on the main thread."""
-        off_x, off_y = getattr(self, "_pending_region_offset", (0, 0))
-        for ans in result.answers:
-            if ans.highlight_rect is not None:
-                x, y, w, h = ans.highlight_rect
-                ans.highlight_rect = (x + off_x, y + off_y, w, h)
-        self._on_quiz_finished(result)
-
-    def _on_quiz_finished_with_offset(self, result, off_x: int, off_y: int) -> None:
-        """Legacy entry point — preserved in case anything else calls it."""
+    def _on_quiz_located(self, result) -> None:
+        """Convert highlight rects from image to desktop coordinates."""
+        off_x, off_y = self._quiz_origin
         for ans in result.answers:
             if ans.highlight_rect is not None:
                 x, y, w, h = ans.highlight_rect
@@ -681,7 +699,6 @@ class ScreenSenseApp(QObject):
 
     def _grab_region(self, x: int, y: int, w: int, h: int) -> Optional["Frame"]:
         """Capture just the specified screen region."""
-        from .watcher import Frame
         import time as _time
         try:
             import mss
@@ -714,7 +731,7 @@ class ScreenSenseApp(QObject):
                 }
                 raw = sct.grab(clipped)
                 img = Image.frombytes("RGB", raw.size, raw.rgb)
-            return Frame(image=img, timestamp=_time.time())
+            return Frame(image=img, timestamp=_time.time(), origin=(left, top))
         except Exception as e:
             import traceback
             print(f"[ScreenSense] _grab_region failed:\n"
@@ -751,7 +768,7 @@ class ScreenSenseApp(QObject):
             self.panel.title.setText("ScreenSense")
             if img is not None:
                 from .llm_client import Turn
-                from .watcher import to_png_bytes
+                from .capture import to_png_bytes
                 self._reset_conversation()
                 self.conversation.turns.append(Turn(
                     role="user",
@@ -793,6 +810,9 @@ class ScreenSenseApp(QObject):
         self.panel.title.setText("Quiz answer" if n == 1 else f"Quiz answers ({n})")
         self.panel.body.setPlainText(answer_text)
         self.panel.finish()
+
+        if not self.config.highlight_enabled:
+            return
 
         # Build the highlight overlay from whichever answers we could locate
         targets: list[HighlightTarget] = []
@@ -857,7 +877,8 @@ class ScreenSenseApp(QObject):
 
         # Note on match quality only matters for the on-screen highlight; on
         # Telegram there's no highlight so we skip the "highlighted N of M" note.
-        if not self._telegram_mode() and result.matched_count < n:
+        if (self.config.highlight_enabled and not self._telegram_mode()
+                and result.matched_count < n):
             missed = n - result.matched_count
             lines.append("")
             if result.matched_count == 0:
@@ -890,25 +911,34 @@ class ScreenSenseApp(QObject):
         self._run_worker(worker, thread)
 
     def _handle_followup(self, question: str) -> None:
+        self._force_telegram = False
         worker, thread = ask_followup(self.provider, self.conversation, question)
         self._run_worker(worker, thread)
 
     def _run_worker(self, worker, thread) -> None:
-        from PySide6.QtCore import Qt
-        # Streaming chunks come fast from the worker thread; QueuedConnection
-        # marshals each one back to the main thread before it reaches the panel.
         # In Telegram mode we suppress the on-screen panel entirely and instead
-        # send the full collected text in _on_finished, so we skip the chunk
-        # connection.
-        if not self._telegram_mode():
-            worker.chunk.connect(self.panel.append_chunk, Qt.ConnectionType.QueuedConnection)
-        worker.finished.connect(self._on_finished, Qt.ConnectionType.QueuedConnection)
-        worker.failed.connect(self._on_failed, Qt.ConnectionType.QueuedConnection)
-        worker.finished.connect(thread.quit)
-        worker.failed.connect(thread.quit)
-        thread.finished.connect(thread.deleteLater)
-        self._worker, self._worker_thread = worker, thread
+        # send the full collected text in _on_finished, so we skip the chunks.
+        on_chunk = None if self._telegram_mode() else self.panel.append_chunk
+        self._start_request(worker, thread, self._on_finished, on_chunk)
+
+    def _start_request(self, worker, thread, on_finished, on_chunk=None) -> None:
+        """Start a request, replacing any earlier one still in progress.
+
+        The replaced request can't be interrupted, so it runs to completion in
+        the background with its result ignored.
+        """
+        if self._current_request is not None:
+            self._current_request.active = False
+        req = _Request(worker, thread, on_finished, self._on_failed, on_chunk)
+        req.done.connect(self._on_request_done)
+        self._requests.add(req)
+        self._current_request = req
         thread.start()
+
+    def _on_request_done(self, req: _Request) -> None:
+        self._requests.discard(req)
+        if self._current_request is req:
+            self._current_request = None
 
     def _on_finished(self, full_text: str) -> None:
         # Persist the LLM's response in conversation so follow-ups have context.
@@ -945,8 +975,5 @@ class ScreenSenseApp(QObject):
                 self.trigger_server.stop()
             except Exception:
                 pass
-        self.watcher.stop()
-        self.watcher_thread.quit()
-        self.watcher_thread.wait(1500)
         self.tray.hide()
         self.app.quit()

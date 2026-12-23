@@ -1,11 +1,11 @@
-"""Qt UI: floating answer panel and unobtrusive auto-suggest toasts.
+"""Qt UI: floating answer panel.
 
 Polished look without heavy dependencies — pure PySide6, custom stylesheet,
 frameless windows with rounded corners and drop shadows.
 """
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, QPoint, QPropertyAnimation, QTimer, Signal, QEasingCurve
+from PySide6.QtCore import Qt, QPoint, Signal
 from PySide6.QtGui import QColor, QGuiApplication, QFont, QPainter, QPainterPath, QBrush
 from PySide6.QtWidgets import (
     QGraphicsDropShadowEffect, QHBoxLayout, QLabel, QLineEdit, QPushButton,
@@ -171,6 +171,10 @@ class AnswerPanel(Card):
         self.input.setEnabled(True)
 
     def _send(self) -> None:
+        # Enter in the text box lands here too, even while the button is
+        # disabled. Keep what was typed until the current answer is done.
+        if not self.send_btn.isEnabled():
+            return
         q = self.input.text().strip()
         if not q:
             return
@@ -182,50 +186,3 @@ class AnswerPanel(Card):
     def _on_close(self) -> None:
         self.hide()
         self.closed.emit()
-
-
-class Toast(Card):
-    """Small auto-suggest popup. Fades in/out, dismissible, click-to-act."""
-
-    clicked = Signal()
-
-    def __init__(self, message: str, action_label: str = "Analyze"):
-        super().__init__()
-        self.resize(340, 90)
-        self.add_shadow()
-
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(28, 24, 28, 24)
-        self.label = QLabel(message)
-        self.label.setWordWrap(True)
-        self.action = QPushButton(action_label)
-        self.action.setObjectName("primary")
-        self.action.clicked.connect(self.clicked.emit)
-        layout.addWidget(self.label, 1)
-        layout.addWidget(self.action)
-
-        screen = QGuiApplication.primaryScreen().availableGeometry()
-        self.move(screen.right() - self.width() - 24, screen.top() + 24)
-
-        # auto-dismiss after 8s
-        QTimer.singleShot(8000, self.fade_out)
-
-        self.setWindowOpacity(0.0)
-        self.anim_in = QPropertyAnimation(self, b"windowOpacity")
-        self.anim_in.setDuration(180)
-        self.anim_in.setStartValue(0.0)
-        self.anim_in.setEndValue(1.0)
-        self.anim_in.setEasingCurve(QEasingCurve.Type.OutCubic)
-
-    def show(self) -> None:
-        super().show()
-        self.anim_in.start()
-
-    def fade_out(self) -> None:
-        anim = QPropertyAnimation(self, b"windowOpacity", self)
-        anim.setDuration(220)
-        anim.setStartValue(self.windowOpacity())
-        anim.setEndValue(0.0)
-        anim.finished.connect(self.close)
-        anim.start()
-        self._anim_out = anim  # keep reference

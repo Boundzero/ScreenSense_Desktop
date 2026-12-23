@@ -4,9 +4,14 @@
 # -*- mode: python ; coding: utf-8 -*-
 
 import os
-from PyInstaller.utils.hooks import collect_submodules
+import sys
+from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 
 block_cipher = None
+
+sys.path.insert(0, SPECPATH)
+from build_version import stamp
+version_info, build_file = stamp('screensense', 'ScreenSense')
 
 # Use icon.ico if it exists, otherwise build without one.
 ICON_PATH = 'icon.ico' if os.path.exists('icon.ico') else None
@@ -19,7 +24,9 @@ a = Analysis(
     ['run_screensense.py'],   # standalone entry point (uses absolute imports)
     pathex=['.'],              # current dir contains the screensense/ package
     binaries=[],
-    datas=[],
+    # OCR models and config. Without these OCR silently finds no text, so quiz
+    # highlights don't work.
+    datas=collect_data_files('rapidocr_onnxruntime'),
     hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},
@@ -56,4 +63,7 @@ exe = EXE(
     codesign_identity=None,
     entitlements_file=None,
     icon=ICON_PATH,
+    version=version_info,
 )
+
+build_file.unlink()
